@@ -136,7 +136,7 @@ impl BlockStore {
         block: BlockAndReceipts,
     ) {
         if blocks.peek(&hash).is_none() {
-            while blocks.len() >= blocks.limiter().max_length() as usize {
+            while blocks.len() >= blocks.max_length() as usize {
                 let Some((evicted_hash, evicted)) = blocks.pop_oldest() else { break };
                 if canonical_hashes.get(&evicted.number()) == Some(&evicted_hash) {
                     canonical_hashes.remove(&evicted.number());

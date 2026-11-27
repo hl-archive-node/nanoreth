@@ -1,0 +1,31 @@
+From a1232cb03f230a144cb3bb0142e30886d0b7d63c Mon Sep 17 00:00:00 2001
+From: sprites0 <199826320+sprites0@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 03:09:02 +0000
+Subject: [PATCH 2/2] fix(stages): saturate the static file header unwind count
+
+If the static file header tip is below the unwind target, the plain
+subtraction underflows: a panic in debug builds and, in release, a
+wrapped count handed to prune_headers. Carried over from the v1.8.2
+fork (d67de55e9b); the rest of that commit is upstream.
+
+(cherry picked from commit c6e0a06b6f2739b63ccd625823d17d333bfdc31b)
+---
+ crates/stages/stages/src/stages/headers.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/stages/stages/src/stages/headers.rs b/crates/stages/stages/src/stages/headers.rs
+index 7beda91e6..456da1095 100644
+--- a/crates/stages/stages/src/stages/headers.rs
++++ b/crates/stages/stages/src/stages/headers.rs
+@@ -344,7 +344,7 @@ where
+         let highest_block = static_file_provider
+             .get_highest_static_file_block(StaticFileSegment::Headers)
+             .unwrap_or_default();
+-        let static_file_headers_to_unwind = highest_block - input.unwind_to;
++        let static_file_headers_to_unwind = highest_block.saturating_sub(input.unwind_to);
+         for block_number in (input.unwind_to + 1)..=highest_block {
+             let hash = static_file_provider.block_hash(block_number)?;
+             // we have to delete from HeaderNumbers here as well as in the above unwind, since that
+-- 
+2.43.0
+
