@@ -26,67 +26,53 @@ lto = "fat"
 codegen-units = 1
 
 [dependencies]
-reth = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b", default-features = false, features = ["gmp", "jemalloc", "js-tracer"] }
-reth-cli = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-cli-commands = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-basic-payload-builder = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-db = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-db-api = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-chainspec = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-cli-util = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-discv4 = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-engine-primitives = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-ethereum-forks = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-ethereum-payload-builder = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-ethereum-primitives = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-eth-wire = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-eth-wire-types = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-evm = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-evm-ethereum = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-node-core = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-revm = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b", features = ["portable"] }
-reth-network = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-network-p2p = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-network-api = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-node-ethereum = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-network-peers = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-payload-primitives = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
+reth = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c", default-features = false, features = ["gmp", "jemalloc", "js-tracer"] }
+reth-cli = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-cli-commands = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-db = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-db-api = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-chainspec = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-cli-util = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-discv4 = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-engine-primitives = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-ethereum-forks = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-ethereum-primitives = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-eth-wire = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-evm = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-evm-ethereum = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-tasks = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-node-core = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-network = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-network-api = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-node-ethereum = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-network-peers = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-payload-primitives = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
 reth-primitives-traits = { version = "0.8.2", default-features = false }
-reth-provider = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b", features = ["test-utils"] }
-reth-rpc = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-eth-api = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-engine-api = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-tracing = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-trie-common = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-trie-db = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
+reth-provider = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c", features = ["test-utils"] }
+reth-rpc = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-rpc-eth-api = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-tracing = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
 reth-codecs = { version = "0.8.2", default-features = false }
-reth-transaction-pool = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-stages-types = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-storage-api = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-errors = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-convert = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-eth-types = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-server-types = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-metrics = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-builder = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-ipc = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-reth-rpc-layer = { git = "https://github.com/hl-archive-node/reth", rev = "c6e0a06b6f2739b63ccd625823d17d333bfdc31b" }
-# `memory_limit` makes revm enforce `CfgEnv::memory_limit` (default 4 GiB - 1, set for RPC calls
-# from `--rpc.evm-memory-limit`). Without it the limit is `u64::MAX`, and a call with enough gas can
-# grow memory until the size computation in a nested frame wraps. reth-rpc-eth-api enables it too;
-# it is named here so nanoreth does not depend on feature unification for it. No block can pay for
-# 4 GiB of memory, so the limit does not change consensus.
-revm = { version = "43.0.3", default-features = false, features = ["memory_limit"] }
+reth-transaction-pool = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-stages-types = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-storage-api = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-errors = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-rpc-convert = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-rpc-eth-types = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-rpc-server-types = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-metrics = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-rpc-builder = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+reth-rpc-layer = { git = "https://github.com/hl-archive-node/reth", rev = "a1232cb03f230a144cb3bb0142e30886d0b7d63c" }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
 
 # alloy dependencies
 alloy-genesis = { version = "2.5.0", default-features = false }
 alloy-consensus = { version = "2.5.0", default-features = false }
 alloy-chains = { version = "0.2.33", default-features = false }
 alloy-eips = { version = "2.5.0", default-features = false }
-alloy-evm = { version = "0.39.0", default-features = false }
-alloy-json-abi = { version = "1.6.1", default-features = false }
+alloy-eip7928 = { version = "0.4.10", default-features = false, features = ["rlp"] }
 alloy-json-rpc = { version = "2.5.0", default-features = false }
-alloy-dyn-abi = "1.6.1"
 alloy-network = { version = "2.5.0", default-features = false }
 alloy-primitives = { version = "1.6.1", default-features = false, features = ["map-foldhash"] }
 alloy-rlp = { version = "0.3.16", default-features = false, features = ["core-net"] }
@@ -95,8 +81,6 @@ alloy-rpc-types-eth = { version = "2.5.0", default-features = false }
 alloy-rpc-types-engine = { version = "2.5.0", default-features = false }
 alloy-serde = { version = "2.5.0", default-features = false }
 alloy-signer = { version = "2.5.0", default-features = false }
-alloy-sol-macro = "1.6.1"
-alloy-sol-types = { version = "1.6.1", default-features = false }
 
 jsonrpsee = "0.26.0"
 jsonrpsee-core = "0.26.0"
@@ -107,14 +91,11 @@ auto_impl = "1"
 async-trait = "0.1.68"
 bytes = { version = "1.5", default-features = false }
 clap = { version = "4", features = ["derive"] }
-cfg-if = { version = "1.0", default-features = false }
 derive_more = { version = "2", default-features = false, features = ["full"] }
 eyre = "0.6"
 futures = "0.3"
-lazy_static = "1.4.0"
-once_cell = { version = "1.19", default-features = false, features = ["critical-section"] }
 parking_lot = "0.12"
-revm-inspectors = "0.44.3"
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
 serde = { version = "1.0", features = ["derive"], default-features = false }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 thiserror = { version = "2.0.0", default-features = false }
@@ -152,7 +133,6 @@ min-debug-logs = [
 dev = [
     "reth-cli-commands/arbitrary",
     "reth/dev",
-    "revm/dev",
 ]
 
 serde = [
@@ -165,16 +145,11 @@ serde = [
     "bytes/serde",
     "parking_lot/serde",
     "reth-eth-wire/serde",
-    "reth-eth-wire-types/serde",
     "reth-ethereum-forks/serde",
     "reth-ethereum-primitives/serde",
     "reth-network/serde",
     "reth-network-api/serde",
     "reth-primitives-traits/serde",
-    "reth-revm/serde",
-    "reth-trie-common/serde",
-    "reth-trie-db/serde",
-    "revm/serde",
 ]
 
 client = [
@@ -189,3 +164,16 @@ tempfile = "3.20.0"
 [build-dependencies]
 vergen = { version = "10.0.1", features = ["build", "cargo", "emit_and_set"] }
 vergen-git2 = "10.0.1"
+[patch."https://github.com/alloy-rs/evm2"]
+evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-macros = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+
+[patch.crates-io]
+# reth-core
+reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }

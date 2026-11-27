@@ -5,7 +5,7 @@ use crate::{
     evm::spec::HlSpecId,
 };
 use alloy_primitives::Address;
-use revm::precompile::{blake2, bn254, kzg_point_evaluation, modexp, secp256k1};
+use evm2::precompiles::PrecompileId;
 use std::sync::OnceLock;
 
 /// Mainnet MRB activation height announced by Hyperliquid.
@@ -61,36 +61,57 @@ pub const fn is_active_at(block_number: u64, activation_block: Option<u64>) -> b
     }
 }
 
-pub fn precompile_multiplier(address: Address) -> u64 {
-    if address == *secp256k1::ECRECOVER.address() {
-        5
-    } else if address == *modexp::BERLIN.address()
-        || address == bn254::add::ADDRESS
-        || address == bn254::mul::ADDRESS
-        || address == bn254::pair::ADDRESS
-        || address == *blake2::FUN.address()
-    {
-        10
-    } else if address == kzg_point_evaluation::ADDRESS {
-        40
-    } else {
-        1
+/// `ECRECOVER`.
+pub const ECRECOVER: Address = precompile_address(0x01);
+/// `MODEXP`.
+pub const MODEXP: Address = precompile_address(0x05);
+/// BN254 `ECADD`.
+pub const BN254_ADD: Address = precompile_address(0x06);
+/// BN254 `ECMUL`.
+pub const BN254_MUL: Address = precompile_address(0x07);
+/// BN254 `ECPAIRING`.
+pub const BN254_PAIR: Address = precompile_address(0x08);
+/// `BLAKE2F`.
+pub const BLAKE2F: Address = precompile_address(0x09);
+/// KZG point evaluation.
+pub const KZG_POINT_EVALUATION: Address = precompile_address(0x0a);
+
+const fn precompile_address(last_byte: u8) -> Address {
+    let mut bytes = [0u8; 20];
+    bytes[19] = last_byte;
+    Address::new(bytes)
+}
+
+/// The MRB price multiplier of the precompile at its Ethereum address.
+pub const fn precompile_multiplier(address: Address) -> u64 {
+    match address {
+        ECRECOVER => 5,
+        MODEXP | BN254_ADD | BN254_MUL | BN254_PAIR | BLAKE2F => 10,
+        KZG_POINT_EVALUATION => 40,
+        _ => 1,
+    }
+}
+
+/// The MRB price multiplier of the precompile `id`, wherever it is installed.
+///
+/// Keyed by id rather than address so that a precompile moved by a state override keeps its price.
+pub const fn precompile_id_multiplier(id: &PrecompileId) -> u64 {
+    match id {
+        PrecompileId::EcRec => 5,
+        PrecompileId::ModExp |
+        PrecompileId::Bn254Add |
+        PrecompileId::Bn254Mul |
+        PrecompileId::Bn254Pairing |
+        PrecompileId::Blake2F => 10,
+        PrecompileId::KzgPointEvaluation => 40,
+        _ => 1,
     }
 }
 
 pub fn affected_precompile_addresses() -> [Address; 7] {
-    [
-        *secp256k1::ECRECOVER.address(),
-        *modexp::BERLIN.address(),
-        bn254::add::ADDRESS,
-        bn254::mul::ADDRESS,
-        bn254::pair::ADDRESS,
-        *blake2::FUN.address(),
-        kzg_point_evaluation::ADDRESS,
-    ]
+    [ECRECOVER, MODEXP, BN254_ADD, BN254_MUL, BN254_PAIR, BLAKE2F, KZG_POINT_EVALUATION]
 }
 
-/// Activation height shared by every test that sets it, since the height is fixed per process.
 #[cfg(test)]
 pub(crate) const TEST_ACTIVATION_BLOCK: u64 = 1_000;
 
@@ -131,14 +152,31 @@ mod tests {
     }
 
     #[test]
-    fn multiplier_table_uses_revm_precompile_addresses() {
-        assert_eq!(precompile_multiplier(*secp256k1::ECRECOVER.address()), 5);
-        assert_eq!(precompile_multiplier(*modexp::BERLIN.address()), 10);
-        assert_eq!(precompile_multiplier(bn254::add::ADDRESS), 10);
-        assert_eq!(precompile_multiplier(bn254::mul::ADDRESS), 10);
-        assert_eq!(precompile_multiplier(bn254::pair::ADDRESS), 10);
-        assert_eq!(precompile_multiplier(*blake2::FUN.address()), 10);
-        assert_eq!(precompile_multiplier(kzg_point_evaluation::ADDRESS), 40);
+    fn multiplier_table_uses_the_ethereum_precompile_addresses() {
+        let base = evm2::Precompiles::<evm2::BaseEvmTypes>::base(evm2::SpecId::CANCUN);
+        for address in affected_precompile_addresses() {
+            assert!(evm2::evm::precompile::PrecompileProvider::contains(&base, &address));
+        }
+        assert_eq!(precompile_multiplier(ECRECOVER), 5);
+        assert_eq!(precompile_multiplier(MODEXP), 10);
+        assert_eq!(precompile_multiplier(BN254_ADD), 10);
+        assert_eq!(precompile_multiplier(BN254_MUL), 10);
+        assert_eq!(precompile_multiplier(BN254_PAIR), 10);
+        assert_eq!(precompile_multiplier(BLAKE2F), 10);
+        assert_eq!(precompile_multiplier(KZG_POINT_EVALUATION), 40);
         assert_eq!(precompile_multiplier(Address::ZERO), 1);
+    }
+
+    #[test]
+    fn id_multipliers_match_the_address_table() {
+        let base = evm2::Precompiles::<evm2::BaseEvmTypes>::base(evm2::SpecId::CANCUN);
+        for address in base.as_map().addresses() {
+            let precompile = base.as_map().get(&address).unwrap();
+            assert_eq!(
+                precompile_id_multiplier(precompile.id()),
+                precompile_multiplier(address),
+                "{address}"
+            );
+        }
     }
 }
