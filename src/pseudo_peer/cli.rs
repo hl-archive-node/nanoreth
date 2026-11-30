@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use crate::pseudo_peer::HlNodeBlockSourceArgs;
 
-use super::config::BlockSourceConfig;
+use super::{config::BlockSourceConfig, patch::load_gap_files};
 use clap::{Args, Parser};
 use reth_node_core::args::LogArgs;
 
@@ -49,15 +49,23 @@ pub struct BlockSourceArgs {
         default_value = "5000"
     )]
     local_fallback_threshold: u64,
+
+    /// File of blocks to serve in place of the block source, for heights missing from it.
+    /// Same format as the gap files built into nanoreth: a JSON array of blocks, optionally
+    /// lz4-compressed. The blocks must be one consecutive range linked by parent hash.
+    /// Repeat the flag to load several files.
+    #[arg(long = "gap-blocks", value_name = "FILE")]
+    gap_blocks: Vec<PathBuf>,
 }
 
 impl BlockSourceArgs {
     pub async fn parse(&self) -> eyre::Result<Option<BlockSourceConfig>> {
         let Some(config) = self.create_base_config().await? else {
+            eyre::ensure!(self.gap_blocks.is_empty(), "--gap-blocks requires a block source");
             return Ok(None);
         };
         let config = self.apply_node_source_config(config);
-        Ok(Some(config))
+        Ok(Some(config.with_gap_blocks(load_gap_files(&self.gap_blocks)?)))
     }
 
     async fn create_base_config(&self) -> eyre::Result<Option<BlockSourceConfig>> {
@@ -146,5 +154,27 @@ mod tests {
         assert_eq!(cli.args.s3_concurrency.get(), 8);
         let cli = Cli::try_parse_from(["test"]).unwrap();
         assert_eq!(cli.args.s3_concurrency.get(), 1000);
+    }
+
+    /// `--gap-blocks` files are loaded and checked at startup, and need a block source to serve.
+    #[tokio::test]
+    async fn gap_blocks_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        let missing = missing.to_str().unwrap();
+        let blocks = dir.path().join("blocks");
+        let blocks = blocks.to_str().unwrap();
+
+        let cli = Cli::try_parse_from(["test", "--gap-blocks", missing]).unwrap();
+        let err = cli.args.parse().await.unwrap_err();
+        assert!(err.to_string().contains("requires a block source"), "{err}");
+
+        let cli =
+            Cli::try_parse_from(["test", "--ingest-dir", blocks, "--gap-blocks", missing]).unwrap();
+        let err = format!("{:#}", cli.args.parse().await.unwrap_err());
+        assert!(err.contains("missing.json"), "{err}");
+
+        let cli = Cli::try_parse_from(["test", "--ingest-dir", blocks]).unwrap();
+        assert!(cli.args.parse().await.unwrap().unwrap().gap_blocks.is_empty());
     }
 }
