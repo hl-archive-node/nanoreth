@@ -6,8 +6,12 @@ use std::{collections::HashMap, io::Read};
 /// - `testnet_gaps.json.lz4`: 50927214..=50929512
 /// - `testnet_gaps_69038325.json.lz4`: 69038325..=69071492, rebuilt with `reth-hl rpc-to-blocks`
 ///   from another nanoreth node's RPC (hash chain pinned to the S3 blocks on both sides).
-static TESTNET_GAPS_LZ4: &[&[u8]] =
-    &[include_bytes!("testnet_gaps.json.lz4"), include_bytes!("testnet_gaps_69038325.json.lz4")];
+/// - `testnet_gaps_70809157.json.lz4`: 70809157..=70809160, rebuilt the same way.
+static TESTNET_GAPS_LZ4: &[&[u8]] = &[
+    include_bytes!("testnet_gaps.json.lz4"),
+    include_bytes!("testnet_gaps_69038325.json.lz4"),
+    include_bytes!("testnet_gaps_70809157.json.lz4"),
+];
 
 /// Returns hardcoded testnet gap blocks keyed by block number.
 /// These are blocks missing from the upstream testnet block sources.
@@ -39,12 +43,20 @@ mod tests {
     #[test]
     fn embedded_testnet_gaps_chain() {
         let blocks = testnet_gap_blocks(TESTNET_CHAIN_ID);
-        for (first, last, before, after_parent) in [(
-            69_038_325u64,
-            69_071_492u64,
-            b256!("718af98a59e22cfbaa9fd6ccd124f8fc59d52947eca59ce34f54032ae4ed9b25"),
-            b256!("3051f88ba9a3c9960b10aa5a133b8d50f26ae230a94b29751261e0b471a41f8b"),
-        )] {
+        for (first, last, before, after_parent) in [
+            (
+                69_038_325u64,
+                69_071_492u64,
+                b256!("718af98a59e22cfbaa9fd6ccd124f8fc59d52947eca59ce34f54032ae4ed9b25"),
+                b256!("3051f88ba9a3c9960b10aa5a133b8d50f26ae230a94b29751261e0b471a41f8b"),
+            ),
+            (
+                70_809_157,
+                70_809_160,
+                b256!("eb3fb645009695a73271a8218b563a48f818b068d6029d90c79218371d6ac006"),
+                b256!("2633b3a3059a4389a1d4219b4834eb3c7c1328d86fdd2c383d27634d196a47da"),
+            ),
+        ] {
             let mut parent = before;
             for n in first..=last {
                 let b = blocks.get(&n).unwrap_or_else(|| panic!("missing block {n}"));
