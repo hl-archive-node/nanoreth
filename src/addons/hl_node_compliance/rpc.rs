@@ -31,8 +31,8 @@ use reth_provider::{
 };
 use reth_rpc::{EthFilter, EthPubSub};
 use reth_rpc_eth_api::{
-    EthApiTypes, EthFilterApiServer, FromEthApiError, RpcBlock, RpcConvert, RpcReceipt,
-    RpcTransaction,
+    EthApiServer, EthApiTypes, EthFilterApiServer, FromEthApiError, RpcBlock, RpcConvert,
+    RpcReceipt, RpcTransaction,
     helpers::{EthBlocks, EthTransactions},
     transaction::ConvertReceiptInput,
 };
@@ -581,6 +581,9 @@ pub trait EthBlockApi<B: RpcObject, R: RpcObject, T: RpcObject> {
     #[method(name = "getTransactionReceipt", with_extensions)]
     async fn transaction_receipt(&self, hash: B256) -> RpcResult<Option<R>>;
 
+    #[method(name = "getTransactionByHash", with_extensions)]
+    async fn transaction_by_hash(&self, hash: B256) -> RpcResult<Option<T>>;
+
     #[method(name = "getTransactionByBlockHashAndIndex", with_extensions)]
     async fn transaction_by_block_hash_and_index(
         &self,
@@ -859,6 +862,27 @@ fn adjust_transaction_index(
     tx
 }
 
+/// Maps a tx looked up by hash to its compliant form: system txs are hidden, and a user tx's
+/// `transactionIndex` is shifted back past the system txs so it matches the filtered block.
+/// Pending txs (no block yet) pass through unchanged.
+fn adjust_transaction_by_hash<Eth: EthWrapper>(
+    tx: alloy_rpc_types_eth::Transaction,
+    eth_api: &Eth,
+) -> Result<Option<alloy_rpc_types_eth::Transaction>, Eth::Error> {
+    let (Some(block_hash), Some(index)) = (tx.block_hash, tx.transaction_index) else {
+        return Ok(Some(tx));
+    };
+    let Some(system_tx_count) =
+        system_tx_count_for_block(eth_api, BlockId::Hash(block_hash.into()))?
+    else {
+        return Ok(None);
+    };
+    if (index as usize) < system_tx_count {
+        return Ok(None);
+    }
+    Ok(Some(adjust_transaction_index(tx, system_tx_count)))
+}
+
 #[async_trait]
 impl<Eth: EthWrapper>
     EthBlockApiServer<
@@ -967,6 +991,23 @@ where
                 .instrument(engine_span!())
                 .await?)
         }
+    }
+
+    /// Handler for: `eth_getTransactionByHash`
+    async fn transaction_by_hash(
+        &self,
+        ext: &Extensions,
+        hash: B256,
+    ) -> RpcResult<Option<RpcTransaction<Eth::NetworkTypes>>> {
+        trace!(target: "rpc::eth", ?hash, "Serving eth_getTransactionByHash");
+        let tx = EthApiServer::transaction_by_hash(&*self.eth_api, hash)
+            .instrument(engine_span!())
+            .await?;
+        if !is_hl_compliant(ext, self.default_compliant) {
+            return Ok(tx);
+        }
+        let Some(tx) = tx else { return Ok(None) };
+        Ok(adjust_transaction_by_hash(tx, &*self.eth_api)?)
     }
 
     /// Handler for: `eth_getBlockReceipts`
