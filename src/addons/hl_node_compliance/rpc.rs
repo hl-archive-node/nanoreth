@@ -16,7 +16,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcObject;
-use alloy_primitives::{B256, Bytes, U256};
+use alloy_primitives::{Address, B256, Bytes, U64, U256};
 use alloy_rpc_types::{
     BlockTransactions, Filter, FilterChanges, FilterId, Index, Log, TransactionInfo,
     pubsub::{Params, SubscriptionKind, TransactionReceiptsParams},
@@ -584,6 +584,16 @@ pub trait EthBlockApi<B: RpcObject, R: RpcObject, T: RpcObject> {
     #[method(name = "getTransactionByHash", with_extensions)]
     async fn transaction_by_hash(&self, hash: B256) -> RpcResult<Option<T>>;
 
+    #[method(name = "getRawTransactionByHash", with_extensions)]
+    async fn raw_transaction_by_hash(&self, hash: B256) -> RpcResult<Option<Bytes>>;
+
+    #[method(name = "getTransactionBySenderAndNonce", with_extensions)]
+    async fn transaction_by_sender_and_nonce(
+        &self,
+        address: Address,
+        nonce: U64,
+    ) -> RpcResult<Option<T>>;
+
     #[method(name = "getTransactionByBlockHashAndIndex", with_extensions)]
     async fn transaction_by_block_hash_and_index(
         &self,
@@ -862,11 +872,17 @@ fn adjust_transaction_index(
     tx
 }
 
-/// Maps a tx looked up by hash to its compliant form: system txs are hidden, and a user tx's
-/// `transactionIndex` is shifted back past the system txs so it matches the filtered block.
-/// Pending txs (no block yet) pass through unchanged.
-fn adjust_transaction_by_hash<Eth: EthWrapper>(
-    tx: alloy_rpc_types_eth::Transaction,
+/// Maps a tx's index in the full block to its index in the compliant block, where the first
+/// `system_tx_count` txs are hidden. Returns `None` for a system tx.
+fn compliant_tx_index(index: u64, system_tx_count: usize) -> Option<u64> {
+    index.checked_sub(system_tx_count as u64)
+}
+
+/// Maps a tx found outside a block query (by hash, by sender and nonce) to its compliant form:
+/// system txs are hidden, and a user tx's `transactionIndex` is shifted back past the system txs
+/// so it matches the filtered block. Pending txs (no block yet) pass through unchanged.
+fn adjust_found_transaction<Eth: EthWrapper>(
+    mut tx: alloy_rpc_types_eth::Transaction,
     eth_api: &Eth,
 ) -> Result<Option<alloy_rpc_types_eth::Transaction>, Eth::Error> {
     let (Some(block_hash), Some(index)) = (tx.block_hash, tx.transaction_index) else {
@@ -877,10 +893,11 @@ fn adjust_transaction_by_hash<Eth: EthWrapper>(
     else {
         return Ok(None);
     };
-    if (index as usize) < system_tx_count {
+    let Some(index) = compliant_tx_index(index, system_tx_count) else {
         return Ok(None);
-    }
-    Ok(Some(adjust_transaction_index(tx, system_tx_count)))
+    };
+    tx.transaction_index = Some(index);
+    Ok(Some(tx))
 }
 
 #[async_trait]
@@ -1007,7 +1024,45 @@ where
             return Ok(tx);
         }
         let Some(tx) = tx else { return Ok(None) };
-        Ok(adjust_transaction_by_hash(tx, &*self.eth_api)?)
+        Ok(adjust_found_transaction(tx, &*self.eth_api)?)
+    }
+
+    /// Handler for: `eth_getRawTransactionByHash`
+    async fn raw_transaction_by_hash(
+        &self,
+        ext: &Extensions,
+        hash: B256,
+    ) -> RpcResult<Option<Bytes>> {
+        trace!(target: "rpc::eth", ?hash, "Serving eth_getRawTransactionByHash");
+        if is_hl_compliant(ext, self.default_compliant) {
+            // Look the tx up to learn whether it is a system tx, which is hidden in compliant mode.
+            let tx = EthApiServer::transaction_by_hash(&*self.eth_api, hash)
+                .instrument(engine_span!())
+                .await?;
+            let Some(tx) = tx else { return Ok(None) };
+            if adjust_found_transaction(tx, &*self.eth_api)?.is_none() {
+                return Ok(None);
+            }
+        }
+        EthApiServer::raw_transaction_by_hash(&*self.eth_api, hash).instrument(engine_span!()).await
+    }
+
+    /// Handler for: `eth_getTransactionBySenderAndNonce`
+    async fn transaction_by_sender_and_nonce(
+        &self,
+        ext: &Extensions,
+        address: Address,
+        nonce: U64,
+    ) -> RpcResult<Option<RpcTransaction<Eth::NetworkTypes>>> {
+        trace!(target: "rpc::eth", ?address, ?nonce, "Serving eth_getTransactionBySenderAndNonce");
+        let tx = EthApiServer::transaction_by_sender_and_nonce(&*self.eth_api, address, nonce)
+            .instrument(engine_span!())
+            .await?;
+        if !is_hl_compliant(ext, self.default_compliant) {
+            return Ok(tx);
+        }
+        let Some(tx) = tx else { return Ok(None) };
+        Ok(adjust_found_transaction(tx, &*self.eth_api)?)
     }
 
     /// Handler for: `eth_getBlockReceipts`
@@ -1203,6 +1258,16 @@ mod tests {
         assert_eq!(usize::from(full_block_index(Index::from(0), 0)), 0);
         assert_eq!(usize::from(full_block_index(Index::from(1), 1)), 2);
         assert_eq!(usize::from(full_block_index(Index::from(3), 2)), 5);
+    }
+
+    #[test]
+    fn compliant_tx_index_hides_system_txs() {
+        assert_eq!(compliant_tx_index(0, 2), None);
+        assert_eq!(compliant_tx_index(1, 2), None);
+        // The first user tx comes right after the system txs.
+        assert_eq!(compliant_tx_index(2, 2), Some(0));
+        assert_eq!(compliant_tx_index(5, 2), Some(3));
+        assert_eq!(compliant_tx_index(3, 0), Some(3));
     }
 
     #[test]
