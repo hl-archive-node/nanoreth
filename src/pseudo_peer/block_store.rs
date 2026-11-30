@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 /// Function that resolves a block hash to its number via the node's database.
 /// Returns `None` if the hash is not yet in the database (e.g. headers not synced yet).
@@ -77,6 +77,20 @@ impl BlockStore {
             gap_blocks,
             recovery_timeout: HASH_RECOVERY_TIMEOUT,
         }
+    }
+
+    /// Serve `blocks` in place of the source, on top of the hardcoded gap blocks. A block
+    /// replaces any gap block already at its height.
+    pub fn with_gap_blocks(mut self, blocks: impl IntoIterator<Item = BlockAndReceipts>) -> Self {
+        for block in blocks {
+            let (number, hash) = (block.number(), block.hash());
+            if let Some(old) = self.gap_blocks.insert(number, block)
+                && old.hash() != hash
+            {
+                warn!(number, old = %old.hash(), new = %hash, "Replacing gap block");
+            }
+        }
+        self
     }
 
     /// Index a block's hash and parent hash in the hash↔number map.
@@ -178,9 +192,13 @@ impl BlockStore {
         Ok(block)
     }
 
-    /// Bypasses source-local caches and replaces the canonical entry if it changed.
+    /// Bypasses source-local caches and replaces the canonical entry if it changed. Gap blocks
+    /// are served in place of the source here too, so a refresh never replaces one.
     pub async fn refresh_by_number(&self, n: u64) -> eyre::Result<(BlockAndReceipts, bool)> {
-        let block = self.source.refresh_block(n).await?;
+        let block = match self.gap_blocks.get(&n) {
+            Some(block) => block.clone(),
+            None => self.source.refresh_block(n).await?,
+        };
         eyre::ensure!(
             block.number() == n,
             "Source returned block {} for requested height {n}",
@@ -397,7 +415,10 @@ impl BlockStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pseudo_peer::sources::{BlockSource, test_utils};
+    use crate::{
+        chainspec::TESTNET_CHAIN_ID,
+        pseudo_peer::sources::{BlockSource, test_utils},
+    };
     use futures::FutureExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
@@ -490,6 +511,35 @@ mod tests {
         fn recommended_chunk_size(&self) -> u64 {
             1
         }
+    }
+
+    /// Blocks added with `with_gap_blocks` are served without asking the source, also on refresh
+    /// and on chains with no hardcoded gap blocks, and replace a hardcoded block at the same
+    /// height.
+    #[tokio::test]
+    async fn loaded_gap_blocks_are_served_instead_of_the_source() {
+        let source = Arc::new(Box::new(BatchSource {
+            blocks: vec![],
+            batches: Arc::new(AtomicUsize::new(0)),
+        }) as Box<dyn BlockSource>);
+        let (b42, b43) = (test_utils::block(42, 1), test_utils::block(43, 1));
+        let store =
+            BlockStore::new(source.clone(), None, 999).with_gap_blocks([b42.clone(), b43.clone()]);
+
+        assert_eq!(store.get_by_number(42).await.unwrap(), b42);
+        assert_eq!(store.get_by_numbers(vec![42, 43]).await.unwrap(), vec![b42, b43.clone()]);
+        assert!(store.get_by_number(44).await.is_err(), "other heights still go to the source");
+        // The testnet poller refreshes the previous height every second; that must not replace
+        // the gap block with the source's.
+        assert_eq!(store.refresh_by_number(43).await.unwrap(), (b43, false));
+
+        let embedded = testnet_gap_blocks(TESTNET_CHAIN_ID);
+        let height = *embedded.keys().min().unwrap();
+        let replacement = test_utils::block(height, 9);
+        let store =
+            BlockStore::new(source, None, TESTNET_CHAIN_ID).with_gap_blocks([replacement.clone()]);
+        assert_ne!(embedded[&height], replacement);
+        assert_eq!(store.get_by_number(height).await.unwrap(), replacement);
     }
 
     #[test]

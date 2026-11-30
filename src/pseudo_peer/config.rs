@@ -2,6 +2,7 @@ use crate::chainspec::HlChainSpec;
 
 use super::{
     block_store::{BlockStore, DbBlockNumberFn},
+    patch::GapBlocks,
     sources::{
         BlockSourceBoxed, HlNodeBlockSource, HlNodeBlockSourceArgs, LocalBlockSource,
         RpcBlockSource, S3BlockSource,
@@ -21,6 +22,8 @@ const S3_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct BlockSourceConfig {
     pub source_type: BlockSourceType,
     pub block_source_from_node: Option<HlNodeBlockSourceArgs>,
+    /// Blocks served in place of the source, loaded from `--gap-blocks` files.
+    pub gap_blocks: GapBlocks,
 }
 
 #[derive(Debug, Clone)]
@@ -32,42 +35,34 @@ pub enum BlockSourceType {
 }
 
 impl BlockSourceConfig {
+    fn new(source_type: BlockSourceType) -> Self {
+        Self { source_type, block_source_from_node: None, gap_blocks: GapBlocks::default() }
+    }
+
     pub async fn s3_default(polling_interval: Duration, concurrency: usize) -> Self {
-        Self {
-            source_type: BlockSourceType::S3Default { polling_interval, concurrency },
-            block_source_from_node: None,
-        }
+        Self::new(BlockSourceType::S3Default { polling_interval, concurrency })
     }
 
     pub async fn s3(bucket: String, polling_interval: Duration, concurrency: usize) -> Self {
-        Self {
-            source_type: BlockSourceType::S3 { bucket, polling_interval, concurrency },
-            block_source_from_node: None,
-        }
+        Self::new(BlockSourceType::S3 { bucket, polling_interval, concurrency })
     }
 
     pub fn local(path: PathBuf) -> Self {
-        Self { source_type: BlockSourceType::Local { path }, block_source_from_node: None }
+        Self::new(BlockSourceType::Local { path })
     }
 
     pub fn rpc(url: String, polling_interval: Duration) -> Self {
-        Self {
-            source_type: BlockSourceType::Rpc { url, polling_interval },
-            block_source_from_node: None,
-        }
+        Self::new(BlockSourceType::Rpc { url, polling_interval })
     }
 
     pub fn local_default() -> Self {
-        Self {
-            source_type: BlockSourceType::Local {
-                path: home_dir()
-                    .expect("home dir not found")
-                    .join("hl")
-                    .join("data")
-                    .join("evm_block_and_receipts"),
-            },
-            block_source_from_node: None,
-        }
+        Self::local(
+            home_dir()
+                .expect("home dir not found")
+                .join("hl")
+                .join("data")
+                .join("evm_block_and_receipts"),
+        )
     }
 
     pub fn with_block_source_from_node(
@@ -75,6 +70,11 @@ impl BlockSourceConfig {
         block_source_from_node: HlNodeBlockSourceArgs,
     ) -> Self {
         self.block_source_from_node = Some(block_source_from_node);
+        self
+    }
+
+    pub fn with_gap_blocks(mut self, gap_blocks: GapBlocks) -> Self {
+        self.gap_blocks = gap_blocks;
         self
     }
 
@@ -125,7 +125,10 @@ impl BlockSourceConfig {
         let block_source = self.create_block_source(chain_spec).await;
         let block_source =
             self.create_block_source_from_node(next_block_number, block_source).await;
-        Arc::new(BlockStore::new(block_source, db_block_number, chain_id))
+        Arc::new(
+            BlockStore::new(block_source, db_block_number, chain_id)
+                .with_gap_blocks(self.gap_blocks.blocks().cloned()),
+        )
     }
 }
 
