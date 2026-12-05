@@ -7,13 +7,12 @@ use crate::{
 };
 use alloy_eips::eip7840::BlobParams;
 use alloy_genesis::Genesis;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{B256, U256};
 use reth_chainspec::{
     BaseFeeParams, ChainSpec, DepositContract, EthChainSpec, EthereumHardfork, EthereumHardforks,
     ForkCondition, ForkFilter, ForkId, Hardforks, Head,
 };
 use reth_discv4::NodeRecord;
-use reth_evm::eth::spec::EthExecutorSpec;
 use std::fmt::Display;
 
 pub const MAINNET_CHAIN_ID: u64 = 999;
@@ -113,12 +112,6 @@ impl HlHardforks for HlChainSpec {
                     .unwrap_or(ForkCondition::Never)
             }
         }
-    }
-}
-
-impl EthExecutorSpec for HlChainSpec {
-    fn deposit_contract_address(&self) -> Option<Address> {
-        None
     }
 }
 
