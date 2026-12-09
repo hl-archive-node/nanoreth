@@ -1,4 +1,4 @@
-use super::{BlockSource, utils};
+use super::{BlockNotFound, BlockSource, utils};
 use crate::node::types::BlockAndReceipts;
 use eyre::Context;
 use futures::{FutureExt, future::BoxFuture};
@@ -53,7 +53,7 @@ impl BlockSource for LocalBlockSource {
             let mut decoder = lz4_flex::frame::FrameDecoder::new(&file[..]);
             let blocks: Vec<BlockAndReceipts> = rmp_serde::from_read(&mut decoder)?;
             metrics.fetched.increment(1);
-            Ok(blocks[0].clone())
+            blocks.into_iter().next().ok_or_else(|| eyre::Report::new(BlockNotFound(height)))
         }
         .boxed()
     }

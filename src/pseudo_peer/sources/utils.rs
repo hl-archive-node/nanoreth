@@ -1,7 +1,49 @@
 //! Shared utilities for block sources
 
-use futures::{StreamExt, TryStreamExt};
+use super::BlockNotFound;
+use futures::{StreamExt, TryStreamExt, stream::FuturesUnordered};
 use std::{future::Future, time::Duration};
+use tracing::debug;
+
+/// How long a single-block request may run before a parallel copy of it is sent.
+pub const HEDGE_DELAY: Duration = Duration::from_secs(1);
+/// Copies of a single-block request that may be sent in total, the first included.
+pub const MAX_HEDGED_REQUESTS: usize = 3;
+
+/// Runs `request`, and sends another copy of it every `delay` it goes unanswered, up to
+/// `max_requests` in total. Returns the first success and drops the other copies. Fails once
+/// every copy sent has failed, or as soon as one answers [`BlockNotFound`]: the source has
+/// answered, so a copy still pending is only a slow way to the same answer.
+///
+/// Meant for one idempotent remote request that now and then never answers until the client
+/// times out (an S3 GET on a congested link). A quick answer, a miss included, sends no copy.
+pub async fn hedged<T, F, Fut>(delay: Duration, max_requests: usize, request: F) -> eyre::Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = eyre::Result<T>>,
+{
+    let mut requests = FuturesUnordered::new();
+    requests.push(request());
+    let mut sent = 1;
+    // Rearmed only when a copy is sent, so a failed copy does not delay the next one.
+    let next_copy = tokio::time::sleep(delay);
+    tokio::pin!(next_copy);
+    loop {
+        tokio::select! {
+            Some(result) = requests.next() => match result {
+                Err(err) if requests.is_empty() || err.is::<BlockNotFound>() => return Err(err),
+                Err(err) => debug!(%err, "Request failed, waiting on a parallel copy"),
+                ok => return ok,
+            },
+            _ = &mut next_copy, if sent < max_requests => {
+                debug!("Request is slow, sending a parallel copy");
+                requests.push(request());
+                sent += 1;
+                next_copy.as_mut().reset(tokio::time::Instant::now() + delay);
+            }
+        }
+    }
+}
 
 /// Runs `f` up to `max_attempts` times, doubling the delay after each failure.
 /// `on_retry` is called with the failed attempt number and its error before each retry.
@@ -20,7 +62,8 @@ where
     loop {
         match f().await {
             Ok(value) => return Ok(value),
-            Err(err) if attempt < max_attempts => {
+            // A block that does not exist is not worth asking for again.
+            Err(err) if attempt < max_attempts && !err.is::<BlockNotFound>() => {
                 on_retry(attempt, &err);
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
@@ -88,6 +131,115 @@ mod tests {
     const TEST_BACKOFF: Duration = Duration::from_millis(1);
 
     #[tokio::test]
+    async fn hedged_sends_one_request_when_it_answers_quickly() {
+        for answer in [Ok(7), Err("not found")] {
+            let calls = AtomicUsize::new(0);
+
+            let result = hedged(Duration::from_millis(200), 3, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                answer.map_err(|err| eyre::eyre!(err))
+            })
+            .await;
+
+            assert_eq!(result.ok(), answer.ok());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn hedged_does_not_wait_on_a_hung_request() {
+        // The second copy's answer is returned, be it the block or a miss.
+        for found in [true, false] {
+            let calls = AtomicUsize::new(0);
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                hedged(Duration::from_millis(20), 3, || {
+                    let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            futures::future::pending::<()>().await;
+                        }
+                        if found { Ok(7) } else { Err(eyre::Report::new(BlockNotFound(7))) }
+                    }
+                }),
+            )
+            .await
+            .expect("stayed stuck on the hung request");
+
+            assert_eq!(result.as_ref().ok(), found.then_some(&7));
+            assert!(found || result.unwrap_err().is::<BlockNotFound>());
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedged_waits_on_a_parallel_copy_when_one_fails() {
+        let calls = AtomicUsize::new(0);
+
+        // The first copy fails after 50 ms; the second, sent at 20 ms, answers at 120 ms.
+        let result = hedged(Duration::from_millis(20), 2, || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return Err(eyre::eyre!("transient error"));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(7)
+            }
+        })
+        .await;
+
+        assert_eq!(result.unwrap(), 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hedged_failed_copy_does_not_delay_the_next_one() {
+        let calls = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+
+        // Copy 1 hangs; copy 2, sent at 200 ms, fails at 350 ms; copy 3 is due at 400 ms, not
+        // 200 ms after the failure (550 ms).
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            hedged(Duration::from_millis(200), 3, || {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match call {
+                        0 => futures::future::pending().await,
+                        1 => {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            Err(eyre::eyre!("transient error"))
+                        }
+                        _ => Ok(7),
+                    }
+                }
+            }),
+        )
+        .await;
+
+        assert_eq!(result.expect("third copy was late").unwrap(), 7, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn hedged_fails_once_every_copy_failed() {
+        let calls = AtomicUsize::new(0);
+
+        let result: eyre::Result<()> = hedged(Duration::from_millis(5), 3, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Err(eyre::eyre!("down"))
+            }
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
     async fn retry_succeeds_after_transient_failures() {
         let calls = AtomicU32::new(0);
         let mut retried = Vec::new();
@@ -103,6 +255,23 @@ mod tests {
         .await;
         assert_eq!(result.unwrap(), 3);
         assert_eq!(retried, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_ask_again_for_a_block_not_found() {
+        let calls = AtomicU32::new(0);
+        let result: eyre::Result<()> = retry_with_backoff(
+            4,
+            TEST_BACKOFF,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err(eyre::Report::new(BlockNotFound(7))) }
+            },
+            |_, _| {},
+        )
+        .await;
+        assert!(result.unwrap_err().is::<BlockNotFound>());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

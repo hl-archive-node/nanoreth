@@ -20,6 +20,11 @@ pub use s3::S3BlockSource;
 
 const DEFAULT_POLLING_INTERVAL: Duration = Duration::from_millis(25);
 
+/// The source answered that it has no block at this height, as opposed to failing to answer.
+#[derive(Debug, thiserror::Error)]
+#[error("Block {0} not found in the source")]
+pub struct BlockNotFound(pub u64);
+
 /// Trait for block sources that can retrieve blocks from various sources
 #[auto_impl(&, &mut, Box, Arc)]
 pub trait BlockSource: Send + Sync + std::fmt::Debug + Unpin + 'static {
@@ -55,6 +60,11 @@ pub trait BlockSource: Send + Sync + std::fmt::Debug + Unpin + 'static {
                 .collect()
         }
         .boxed()
+    }
+
+    /// Highest block the poller may fetch ahead of the one it needs, if the source limits it.
+    fn read_ahead_limit(&self) -> BoxFuture<'static, Option<u64>> {
+        Box::pin(async { None })
     }
 
     /// Returns the polling interval

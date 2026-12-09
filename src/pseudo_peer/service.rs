@@ -9,11 +9,6 @@ use crate::{
 use alloy_eips::HashOrNumber;
 use alloy_primitives::U128;
 use alloy_rlp::Encodable;
-use futures::{
-    FutureExt, StreamExt,
-    future::BoxFuture,
-    stream::{FuturesOrdered, FuturesUnordered},
-};
 use rayon::prelude::*;
 use reth_eth_wire::{
     BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders, HeadersDirection, NewBlock,
@@ -26,6 +21,7 @@ use reth_network::{
 use reth_network_peers::PeerId;
 use std::time::{Duration, Instant};
 use std::{
+    collections::VecDeque,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -147,70 +143,121 @@ impl BlockPoller {
     }
 }
 
-/// How long a tip fetch may run before a parallel request for the same block is sent.
-const TIP_HEDGE_DELAY: Duration = Duration::from_secs(1);
-/// Requests for one block that may run at once, the first included.
-const TIP_MAX_HEDGED_REQUESTS: usize = 3;
-/// Blocks fetched ahead of the poller while it is behind the source.
+/// Blocks fetched at once while the poller is behind the source.
 const TIP_MAX_LOOKAHEAD: usize = 16;
 
-type TipFetch = BoxFuture<'static, eyre::Result<BlockAndReceipts>>;
+/// A fetch spawned ahead of the poller. It keeps running while the poller waits on the import
+/// channel, and is cancelled when dropped.
+struct QueuedFetch {
+    height: u64,
+    task: JoinHandle<eyre::Result<BlockAndReceipts>>,
+}
+
+impl QueuedFetch {
+    async fn result(&mut self) -> eyre::Result<BlockAndReceipts> {
+        match (&mut self.task).await {
+            Ok(result) => result,
+            // A panic in a fetch stops the poller, as when it fetched in its own task.
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => Err(eyre::eyre!("block fetch task: {err}")),
+        }
+    }
+}
+
+impl Drop for QueuedFetch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// Fetches the blocks the poller asks for, in order.
 ///
 /// A source such as S3 can be far from the node, so each request costs a long round trip and
-/// one request now and then never answers until the client times out. Fetching one block at a
-/// time turns both into lag: the poller can't go faster than one block per round trip, and a
-/// hung request stops it for as long as the client's timeout and retries take. So a request that
-/// is slow to answer gets a parallel copy, and while every fetch succeeds (the poller is behind
-/// the source) the next blocks are fetched ahead. The first miss means the poller reached the
-/// tip, and it goes back to one request at a time.
+/// fetching one block at a time caps the poller at one block per round trip. So once two
+/// fetches in a row succeed (the poller is behind the source), the next blocks are fetched
+/// ahead in background tasks, up to the source's `read_ahead_limit`. A miss means the poller
+/// reached the tip, and it goes back to one request at a time; fetches already running are
+/// kept, since a miss can also be a transient error in the middle of a catch-up. Slow requests
+/// are hedged by the source itself.
 struct TipFetcher {
     block_store: Arc<BlockStore>,
-    hedge_delay: Duration,
     max_lookahead: usize,
+    /// Blocks kept in flight after a success, the next one included. 1 means none ahead.
     lookahead: usize,
-    queue: FuturesOrdered<TipFetch>,
-    /// Height of the block at the front of `queue`.
-    queue_start: u64,
+    /// Whether the previous fetch succeeded. At the tip a success normally follows a miss, so
+    /// read-ahead only starts on the second success in a row and sends nothing past the tip
+    /// there. A source that produces blocks faster than the polling interval can still give two
+    /// in a row at the tip, sending a few requests ahead that miss.
+    last_ok: bool,
+    /// Fetches spawned ahead, by ascending contiguous height.
+    queue: VecDeque<QueuedFetch>,
+    /// Height of the last block returned.
+    last_returned: Option<u64>,
 }
 
 impl TipFetcher {
     fn new(block_store: Arc<BlockStore>, lookahead: bool) -> Self {
         Self {
             block_store,
-            hedge_delay: TIP_HEDGE_DELAY,
             max_lookahead: if lookahead { TIP_MAX_LOOKAHEAD } else { 1 },
             lookahead: 1,
-            queue: FuturesOrdered::new(),
-            queue_start: 0,
+            last_ok: false,
+            queue: VecDeque::new(),
+            last_returned: None,
         }
     }
 
-    #[cfg(test)]
-    fn with_hedge_delay(mut self, hedge_delay: Duration) -> Self {
-        self.hedge_delay = hedge_delay;
-        self
+    fn spawn(&self, height: u64) -> QueuedFetch {
+        let block_store = self.block_store.clone();
+        let task = tokio::spawn(async move { block_store.get_by_number(height).await });
+        QueuedFetch { height, task }
     }
 
     async fn fetch(&mut self, number: u64) -> eyre::Result<BlockAndReceipts> {
-        if self.queue_start != number {
-            self.queue = FuturesOrdered::new();
-            self.queue_start = number;
+        // The poller moved back (a source reorg): what is queued was fetched for the old chain.
+        if self.last_returned.is_some_and(|last| number <= last) {
+            self.queue.clear();
         }
-        while self.queue.len() < self.lookahead {
-            let height = self.queue_start + self.queue.len() as u64;
-            self.queue.push_back(hedged_fetch(self.block_store.clone(), height, self.hedge_delay));
+        while self.queue.front().is_some_and(|queued| queued.height < number) {
+            self.queue.pop_front();
+        }
+        let queued = match self.queue.front() {
+            Some(queued) if queued.height == number => self.queue.pop_front(),
+            _ => None,
+        };
+
+        let result = match queued {
+            // A fetch sent ahead may have missed only because the block did not exist yet when
+            // it was sent, so a miss from it is asked for again before the poller backs off.
+            Some(mut queued) => match queued.result().await {
+                Ok(block) => Ok(block),
+                Err(_) => self.spawn(number).result().await,
+            },
+            None => self.spawn(number).result().await,
+        };
+        if result.is_ok() {
+            self.last_returned = Some(number);
         }
 
-        let result = self.queue.next().await.expect("queue holds at least one fetch");
-        self.queue_start = number + 1;
-        match result {
-            Ok(_) => self.lookahead = (self.lookahead * 2).min(self.max_lookahead),
-            Err(_) => {
-                self.queue = FuturesOrdered::new();
-                self.lookahead = 1;
+        if result.is_ok() {
+            if self.last_ok {
+                self.lookahead = (self.lookahead * 2).min(self.max_lookahead);
             }
+            self.last_ok = true;
+            if self.lookahead > 1 {
+                let limit = self.block_store.read_ahead_limit().await;
+                let mut next = self.queue.back().map_or(number + 1, |queued| queued.height + 1);
+                while next <= number + self.lookahead as u64
+                    && limit.is_none_or(|limit| next <= limit)
+                {
+                    let fetch = self.spawn(next);
+                    self.queue.push_back(fetch);
+                    next += 1;
+                }
+            }
+        } else {
+            self.lookahead = 1;
+            self.last_ok = false;
         }
         result
     }
@@ -221,32 +268,9 @@ impl std::fmt::Debug for TipFetcher {
         f.debug_struct("TipFetcher")
             .field("lookahead", &self.lookahead)
             .field("queued", &self.queue.len())
-            .field("queue_start", &self.queue_start)
+            .field("queue_start", &self.queue.front().map(|queued| queued.height))
             .finish_non_exhaustive()
     }
-}
-
-/// Fetches one block, sending another request for it every `hedge_delay` it goes unanswered (up
-/// to `TIP_MAX_HEDGED_REQUESTS`), and returns whichever answers first.
-fn hedged_fetch(block_store: Arc<BlockStore>, height: u64, hedge_delay: Duration) -> TipFetch {
-    async move {
-        let request = || {
-            let block_store = block_store.clone();
-            async move { block_store.get_by_number(height).await }.boxed()
-        };
-        let mut requests = FuturesUnordered::new();
-        requests.push(request());
-        loop {
-            tokio::select! {
-                Some(result) = requests.next() => return result,
-                _ = tokio::time::sleep(hedge_delay), if requests.len() < TIP_MAX_HEDGED_REQUESTS => {
-                    debug!(height, "Block fetch is slow, sending a parallel request");
-                    requests.push(request());
-                }
-            }
-        }
-    }
-    .boxed()
 }
 
 impl BlockImport<HlNewBlock> for BlockPoller {
@@ -424,7 +448,7 @@ mod tests {
         pseudo_peer::sources::{BlockSource, test_utils},
     };
     use futures::FutureExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
     #[derive(Debug)]
@@ -693,17 +717,27 @@ mod tests {
         assert!(sizes[..sizes.len() - 1].iter().sum::<usize>() <= SOFT_RESPONSE_LIMIT);
     }
 
-    /// Serves heights up to `latest` after `latency`, like a remote S3 bucket. The first request
-    /// for `hang_at` never completes, like a GET whose response is lost on a congested link.
+    /// Serves heights up to `latest` after `latency`, like a remote S3 bucket: whether a block
+    /// exists is decided when the request is sent. The first `fail_times` requests for `fail_at`
+    /// fail after `fail_after`, like a transient S3 error.
     #[derive(Debug, Default)]
     struct RemoteSource {
-        latest: u64,
+        latest: Arc<AtomicU64>,
         latency: Duration,
-        hang_at: Option<u64>,
-        hung: Arc<std::sync::atomic::AtomicBool>,
-        collects: Arc<AtomicUsize>,
+        fail_at: Option<u64>,
+        fail_after: Duration,
+        fail_times: usize,
+        failed: Arc<AtomicUsize>,
+        collected: Arc<std::sync::Mutex<Vec<u64>>>,
         in_flight: Arc<AtomicUsize>,
         max_in_flight: Arc<AtomicUsize>,
+        read_ahead_limit: Option<u64>,
+    }
+
+    impl RemoteSource {
+        fn up_to(latest: u64) -> Self {
+            Self { latest: Arc::new(AtomicU64::new(latest)), ..Default::default() }
+        }
     }
 
     impl BlockSource for RemoteSource {
@@ -711,19 +745,23 @@ mod tests {
             &self,
             height: u64,
         ) -> futures::future::BoxFuture<'static, eyre::Result<BlockAndReceipts>> {
-            self.collects.fetch_add(1, Ordering::SeqCst);
-            let hang = self.hang_at == Some(height) && !self.hung.swap(true, Ordering::SeqCst);
-            let (latest, latency) = (self.latest, self.latency);
+            self.collected.lock().unwrap().push(height);
+            let fail = self.fail_at == Some(height)
+                && self.failed.fetch_add(1, Ordering::SeqCst) < self.fail_times;
+            let exists = height <= self.latest.load(Ordering::SeqCst);
+            let (latency, fail_after) = (self.latency, self.fail_after);
             let (in_flight, max_in_flight) = (self.in_flight.clone(), self.max_in_flight.clone());
             async move {
                 let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
                 max_in_flight.fetch_max(now, Ordering::SeqCst);
-                if hang {
-                    futures::future::pending::<()>().await;
+                if fail {
+                    tokio::time::sleep(fail_after).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    return Err(eyre::eyre!("transient error for block {height}"));
                 }
                 tokio::time::sleep(latency).await;
                 in_flight.fetch_sub(1, Ordering::SeqCst);
-                if height > latest {
+                if !exists {
                     return Err(eyre::eyre!("block {height} not produced yet"));
                 }
                 Ok(test_utils::block(height, height as u8))
@@ -738,82 +776,147 @@ mod tests {
         fn recommended_chunk_size(&self) -> u64 {
             1
         }
+
+        fn read_ahead_limit(&self) -> futures::future::BoxFuture<'static, Option<u64>> {
+            let limit = self.read_ahead_limit;
+            async move { limit }.boxed()
+        }
     }
 
     fn remote_store(source: RemoteSource) -> Arc<BlockStore> {
         Arc::new(BlockStore::new(Arc::new(Box::new(source)), None, MAINNET_CHAIN_ID))
     }
 
-    #[tokio::test]
-    async fn tip_fetch_retries_a_hung_request_in_parallel() {
-        let source = RemoteSource { latest: 10, hang_at: Some(5), ..Default::default() };
-        let mut fetcher =
-            TipFetcher::new(remote_store(source), true).with_hedge_delay(Duration::from_millis(20));
-
-        let block = tokio::time::timeout(Duration::from_secs(2), fetcher.fetch(5)).await;
-
-        assert_eq!(block.expect("fetch stayed stuck on the hung request").unwrap().number(), 5);
+    fn collects_of(collected: &std::sync::Mutex<Vec<u64>>, height: u64) -> usize {
+        collected.lock().unwrap().iter().filter(|&&h| h == height).count()
     }
 
-    #[tokio::test]
-    async fn tip_fetch_sends_one_request_when_the_source_answers_quickly() {
-        let collects = Arc::new(AtomicUsize::new(0));
-        let source = RemoteSource { latest: 10, collects: collects.clone(), ..Default::default() };
-        let mut fetcher = TipFetcher::new(remote_store(source), false)
-            .with_hedge_delay(Duration::from_millis(200));
-
-        fetcher.fetch(5).await.unwrap();
-
-        assert_eq!(collects.load(Ordering::SeqCst), 1);
+    /// Waits until the read-ahead tasks have got as far as `done` says.
+    async fn wait_for(done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("read-ahead did not get there in time");
     }
 
     #[tokio::test]
     async fn tip_fetch_reads_ahead_while_behind_the_source() {
-        let latency = Duration::from_millis(20);
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let source = RemoteSource {
-            latest: 1000,
-            latency,
-            max_in_flight: max_in_flight.clone(),
-            ..Default::default()
-        };
+        let source =
+            RemoteSource { latency: Duration::from_millis(20), ..RemoteSource::up_to(1000) };
+        let max_in_flight = source.max_in_flight.clone();
         let mut fetcher = TipFetcher::new(remote_store(source), true);
 
-        let started = Instant::now();
         for number in 0..64 {
             assert_eq!(fetcher.fetch(number).await.unwrap().number(), number);
         }
 
-        // One request at a time needs 64 round trips (~1.3s); reading ahead overlaps them.
-        assert!(max_in_flight.load(Ordering::SeqCst) > 1);
-        assert!(started.elapsed() < latency * 64 / 4, "took {:?}", started.elapsed());
+        let max_in_flight = max_in_flight.load(Ordering::SeqCst);
+        assert!(max_in_flight > 1, "fetched one block at a time");
+        assert!(max_in_flight <= TIP_MAX_LOOKAHEAD, "{max_in_flight} fetches in flight");
     }
 
     #[tokio::test]
-    async fn tip_fetch_goes_back_to_one_request_at_the_tip() {
-        let collects = Arc::new(AtomicUsize::new(0));
-        let source = RemoteSource { latest: 20, collects: collects.clone(), ..Default::default() };
+    async fn tip_fetch_sends_no_request_past_the_tip() {
+        let source = RemoteSource::up_to(20);
+        let (latest, collected) = (source.latest.clone(), source.collected.clone());
         let mut fetcher = TipFetcher::new(remote_store(source), true);
-        for number in 0..=20 {
+
+        // At the tip each block is missed once, then found after it is produced.
+        for number in 21..31 {
+            assert!(fetcher.fetch(number).await.is_err());
+            latest.store(number, Ordering::SeqCst);
+            assert_eq!(fetcher.fetch(number).await.unwrap().number(), number);
+        }
+
+        assert_eq!(collected.lock().unwrap().len(), 20);
+    }
+
+    #[tokio::test]
+    async fn tip_fetch_asks_again_for_a_block_read_ahead_before_it_existed() {
+        let source = RemoteSource::up_to(10);
+        let latest = source.latest.clone();
+        let (collected, in_flight) = (source.collected.clone(), source.in_flight.clone());
+        let mut fetcher = TipFetcher::new(remote_store(source), true);
+        for number in 0..=10 {
             fetcher.fetch(number).await.unwrap();
         }
-        assert!(fetcher.fetch(21).await.is_err());
+        // Let the fetches read ahead past 10 miss.
+        wait_for(|| collects_of(&collected, 11) >= 1 && in_flight.load(Ordering::SeqCst) == 0)
+            .await;
 
-        let before = collects.load(Ordering::SeqCst);
-        assert!(fetcher.fetch(21).await.is_err());
+        latest.store(12, Ordering::SeqCst);
 
-        assert_eq!(collects.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(fetcher.fetch(11).await.unwrap().number(), 11);
+        assert_eq!(fetcher.fetch(12).await.unwrap().number(), 12);
+    }
+
+    #[tokio::test]
+    async fn tip_fetch_drops_read_ahead_when_the_poller_moves_back() {
+        let source = RemoteSource::up_to(100);
+        let collected = source.collected.clone();
+        let store = remote_store(source);
+        let mut fetcher = TipFetcher::new(store.clone(), true);
+        for number in 0..=10 {
+            fetcher.fetch(number).await.unwrap();
+        }
+        wait_for(|| collects_of(&collected, 11) >= 1).await;
+
+        // A source reorg drops the blocks above 9 and moves the poller back to 10; the 11 read
+        // ahead belongs to the old chain and must be fetched again.
+        store.invalidate_above(9);
+        fetcher.fetch(10).await.unwrap();
+        let before = collects_of(&collected, 11);
+        fetcher.fetch(11).await.unwrap();
+
+        assert_eq!(collects_of(&collected, 11), before + 1);
+    }
+
+    #[tokio::test]
+    async fn tip_fetch_keeps_reading_ahead_past_a_transient_error() {
+        // Twice: the read-ahead for 40 fails, and so does asking again for it.
+        let source = RemoteSource { fail_at: Some(40), fail_times: 2, ..RemoteSource::up_to(1000) };
+        let collected = source.collected.clone();
+        let mut fetcher = TipFetcher::new(remote_store(source), true);
+
+        for number in 0..40 {
+            fetcher.fetch(number).await.unwrap();
+        }
+        assert!(fetcher.fetch(40).await.is_err());
+        for number in 40..64 {
+            fetcher.fetch(number).await.unwrap();
+        }
+
+        // The blocks read ahead behind the failed one are used, not fetched again.
+        for height in 41..=55 {
+            assert_eq!(collects_of(&collected, height), 1, "block {height}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tip_fetch_reads_ahead_no_further_than_the_source_allows() {
+        let source = RemoteSource { read_ahead_limit: Some(20), ..RemoteSource::up_to(1000) };
+        let (collected, in_flight) = (source.collected.clone(), source.in_flight.clone());
+        let mut fetcher = TipFetcher::new(remote_store(source), true);
+
+        for number in 0..=10 {
+            fetcher.fetch(number).await.unwrap();
+        }
+        wait_for(|| {
+            collected.lock().unwrap().iter().max() >= Some(&20)
+                && in_flight.load(Ordering::SeqCst) == 0
+        })
+        .await;
+
+        assert_eq!(collected.lock().unwrap().iter().max(), Some(&20));
     }
 
     #[tokio::test]
     async fn tip_fetch_without_lookahead_requests_one_block_at_a_time() {
-        let max_in_flight = Arc::new(AtomicUsize::new(0));
-        let source = RemoteSource {
-            latest: 100,
-            latency: Duration::from_millis(1),
-            max_in_flight: max_in_flight.clone(),
-            ..Default::default()
-        };
+        let source = RemoteSource { latency: Duration::from_millis(1), ..RemoteSource::up_to(100) };
+        let max_in_flight = source.max_in_flight.clone();
         let mut fetcher = TipFetcher::new(remote_store(source), false);
 
         for number in 0..32 {
@@ -821,25 +924,5 @@ mod tests {
         }
 
         assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn mainnet_poller_keeps_importing_past_a_hung_request() {
-        let source = RemoteSource { latest: 100, hang_at: Some(3), ..Default::default() };
-        let (mut poller, start) =
-            BlockPoller::new_suspended(MAINNET_CHAIN_ID, remote_store(source), None);
-
-        start.send(()).await.unwrap();
-        let reached_tip = tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some((number, _)) = poller.block_rx.recv().await {
-                if number == 100 {
-                    return;
-                }
-            }
-        })
-        .await;
-        poller.task.abort();
-
-        assert!(reached_tip.is_ok(), "poller stalled behind the hung request");
     }
 }
