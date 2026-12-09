@@ -410,6 +410,10 @@ impl BlockStore {
     pub fn polling_interval(&self) -> Duration {
         self.source.polling_interval()
     }
+
+    pub async fn read_ahead_limit(&self) -> Option<u64> {
+        self.source.read_ahead_limit().await
+    }
 }
 
 #[cfg(test)]

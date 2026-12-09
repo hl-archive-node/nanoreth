@@ -1,6 +1,6 @@
-use super::{BlockSource, utils};
+use super::{BlockNotFound, BlockSource, utils};
 use crate::node::types::BlockAndReceipts;
-use aws_sdk_s3::types::RequestPayer;
+use aws_sdk_s3::{operation::get_object::GetObjectOutput, types::RequestPayer};
 use futures::{FutureExt, future::BoxFuture};
 use reth_metrics::{Metrics, metrics, metrics::Counter};
 use std::{sync::Arc, time::Duration};
@@ -54,7 +54,10 @@ impl S3BlockSource {
         utils::retry_with_backoff(
             RANGE_FETCH_MAX_ATTEMPTS,
             RANGE_FETCH_INITIAL_BACKOFF,
-            || self.collect_block(height),
+            || {
+                let source = self.clone();
+                async move { Self::read_block(source.send_get(height).await?, height).await }
+            },
             |attempt, err| {
                 self.metrics.retried.increment(1);
                 warn!(height, attempt, %err, "S3 block fetch failed, retrying");
@@ -93,26 +96,56 @@ impl S3BlockSource {
     }
 }
 
-impl BlockSource for S3BlockSource {
-    fn collect_block(&self, height: u64) -> BoxFuture<'static, eyre::Result<BlockAndReceipts>> {
+impl S3BlockSource {
+    /// Sends one GET for one block and returns once S3 starts answering, before the body is
+    /// read. No hedging or retries.
+    fn send_get(&self, height: u64) -> BoxFuture<'static, eyre::Result<GetObjectOutput>> {
         let client = self.client.clone();
         let bucket = self.bucket.clone();
         let metrics = self.metrics.clone();
         async move {
-            let path = utils::rmp_path(height);
             metrics.polling_attempt.increment(1);
-
             let request = client
                 .get_object()
                 .request_payer(RequestPayer::Requester)
                 .bucket(&bucket)
-                .key(path);
-            let response = request.send().await?;
+                .key(utils::rmp_path(height));
+            let response = request.send().await.map_err(|err| {
+                if err.as_service_error().is_some_and(|err| err.is_no_such_key()) {
+                    eyre::Report::new(BlockNotFound(height))
+                } else {
+                    err.into()
+                }
+            })?;
             metrics.fetched.increment(1);
-            let bytes = response.body.collect().await?.into_bytes();
-            let mut decoder = lz4_flex::frame::FrameDecoder::new(&bytes[..]);
-            let blocks: Vec<BlockAndReceipts> = rmp_serde::from_read(&mut decoder)?;
-            Ok(blocks[0].clone())
+            Ok(response)
+        }
+        .boxed()
+    }
+
+    /// Reads and decodes the body of a GET for `height`.
+    async fn read_block(response: GetObjectOutput, height: u64) -> eyre::Result<BlockAndReceipts> {
+        let bytes = response.body.collect().await?.into_bytes();
+        let mut decoder = lz4_flex::frame::FrameDecoder::new(&bytes[..]);
+        let blocks: Vec<BlockAndReceipts> = rmp_serde::from_read(&mut decoder)?;
+        blocks.into_iter().next().ok_or_else(|| eyre::Report::new(BlockNotFound(height)))
+    }
+}
+
+impl BlockSource for S3BlockSource {
+    /// A GET that goes unanswered gets parallel copies: on a link far from the bucket one now
+    /// and then never answers, and would otherwise stall the block poller until the client's
+    /// attempt timeout and retries run out. Only the wait for S3 to start answering is hedged:
+    /// a body that takes long to download is a slow link, and a copy would only add to it.
+    /// Range fetches are not hedged; they retry instead.
+    fn collect_block(&self, height: u64) -> BoxFuture<'static, eyre::Result<BlockAndReceipts>> {
+        let source = self.clone();
+        async move {
+            let response = utils::hedged(utils::HEDGE_DELAY, utils::MAX_HEDGED_REQUESTS, || {
+                source.send_get(height)
+            })
+            .await?;
+            Self::read_block(response, height).await
         }
         .boxed()
     }

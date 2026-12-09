@@ -88,7 +88,9 @@ impl Scanner {
 
     pub fn scan_hour_file(line_stream: &mut LineStream, options: ScanOptions) -> ScanResult {
         let mut new_blocks = Vec::new();
-        let mut last_height = options.start_height;
+        // Moves only past blocks at or above `start_height`: lower ones (hl-node still behind
+        // the node) leave the next block to read where it was.
+        let mut next_expected_height = options.start_height;
         let mut block_ranges = Vec::new();
         let mut current_range: Option<(u64, u64)> = None;
 
@@ -96,7 +98,7 @@ impl Scanner {
             match Self::line_to_evm_block(&line) {
                 Ok((parsed_block, height)) => {
                     if height >= options.start_height {
-                        last_height = last_height.max(height);
+                        next_expected_height = next_expected_height.max(height + 1);
                         if !options.only_load_ranges {
                             new_blocks.push(parsed_block);
                         }
@@ -124,7 +126,7 @@ impl Scanner {
 
         ScanResult {
             path: line_stream.path.clone(),
-            next_expected_height: last_height + current_range.is_some() as u64,
+            next_expected_height,
             new_blocks,
             new_block_ranges: block_ranges,
         }
