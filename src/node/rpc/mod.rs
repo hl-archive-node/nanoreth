@@ -1,27 +1,25 @@
 use crate::{
     HlBlock, HlPrimitives,
     chainspec::HlChainSpec,
-    evm::transaction::HlTxEnvExt,
     node::{
         evm::{
-            ScopedReadPrecompileForwarder, apply_precompiles_with_forwarder, config::HlEvmConfig,
-            factory::RpcPrecompileSource, read_precompile_forwarder::read_precompile_forwarder,
+            ScopedReadPrecompileForwarder, config::HlEvmConfig, factory::RpcPrecompileSource,
+            read_precompile_forwarder::read_precompile_forwarder,
         },
         types::HlExtras,
     },
 };
 use alloy_eips::BlockId;
-use alloy_evm::Evm;
 use alloy_network::Ethereum;
 use alloy_primitives::U256;
 use reth::{
-    api::{FullNodeTypes, HeaderTy, NodeTypes, PrimitivesTy},
+    api::{HeaderTy, NodeTypes},
     builder::{
         FullNodeComponents,
-        rpc::{EthApiBuilder, EthApiCtx},
+        rpc::{EthApiBuilder, EthApiCtx, RpcNodeCoreFor},
     },
     rpc::{
-        eth::{FullEthApiServer, core::EthApiInner},
+        eth::core::EthApiInner,
         server_types::eth::{
             EthApiError, EthStateCache, FeeHistoryCache, GasPriceOracle,
             receipt::EthReceiptConverter,
@@ -32,21 +30,18 @@ use reth::{
         pool::{BlockingTaskGuard, BlockingTaskPool},
     },
 };
-use reth_evm::{ConfigureEvm, EvmEnvFor, HaltReasonFor, InspectorFor, IntoTxEnv, TxEnvFor};
+use reth_evm::ConfigureEvm;
 use reth_primitives_traits::NodePrimitives;
-use reth_primitives_traits::RecoveredBlock;
 use reth_provider::{BlockReaderIdExt, ChainSpecProvider, ProviderError, ProviderHeader};
-use reth_rpc::RpcTypes;
 use reth_rpc_eth_api::{
     EthApiTypes, FromEvmError, RpcConvert, RpcConverter, RpcNodeCore, RpcNodeCoreExt,
     helpers::{
-        EthApiSpec, EthFees, EthState, EthSubscriptions, GetBlockAccessList, LoadFee,
+        Call, EthApiSpec, EthFees, EthState, EthSubscriptions, GetBlockAccessList, LoadFee,
         LoadPendingBlock, LoadState, SpawnBlocking, Trace, pending_block::BuildPendingEnv,
     },
 };
-use reth_rpc_eth_types::{EthApiSettings, cache::db::StateCacheDb};
-use reth_storage_api::{BlockNumReader, ProviderBlock};
-use revm::context::result::ResultAndState;
+use reth_rpc_eth_types::EthApiSettings;
+use reth_storage_api::BlockNumReader;
 use std::{cmp::Ordering, fmt, marker::PhantomData, sync::Arc};
 use tokio::sync::Semaphore;
 
@@ -267,55 +262,18 @@ impl<N, Rpc> GetBlockAccessList for HlEthApi<N, Rpc>
 where
     N: HlRpcNodeCore<Primitives = HlPrimitives, Evm = HlEvmConfig>,
     Rpc: RpcConvert<Primitives = HlPrimitives, Error = EthApiError, Evm = HlEvmConfig>,
+    Self: Trace,
 {
 }
 
+/// The RPC EVM factory installs read precompiles for every EVM, including tracers'; see
+/// [`RpcPrecompileSource`].
 impl<N, Rpc> Trace for HlEthApi<N, Rpc>
 where
     N: HlRpcNodeCore<Primitives = HlPrimitives, Evm = HlEvmConfig>,
     Rpc: RpcConvert<Primitives = HlPrimitives, Error = EthApiError, Evm = HlEvmConfig>,
+    Self: Call,
 {
-    fn inspect<'a>(
-        &self,
-        db: &'a mut StateCacheDb,
-        evm_env: EvmEnvFor<Self::Evm>,
-        tx_env: impl IntoTxEnv<TxEnvFor<Self::Evm>>,
-        inspector: impl InspectorFor<Self::Evm, &'a mut StateCacheDb>,
-    ) -> Result<ResultAndState<HaltReasonFor<Self::Evm>>, Self::Error> {
-        let tx_env: TxEnvFor<Self::Evm> = tx_env.into_tx_env();
-        let pinned = pinned_state_block(tx_env.rpc_state_block_number(), &evm_env);
-
-        // The factory installs read precompiles for the EVM's block; a call whose block number
-        // was overridden reads them as of the state block instead.
-        let mut evm = self.evm_config().evm_with_env_and_inspector(db, evm_env, inspector);
-        if let Some(block_number) = pinned {
-            let (hl_extras, forwarder) = self.hl_call_precompiles(block_number)?;
-            apply_precompiles_with_forwarder(&mut evm, &hl_extras, forwarder);
-        }
-        evm.transact(tx_env).map_err(<EthApiError as FromEvmError<HlEvmConfig>>::from_evm_err)
-    }
-
-    fn apply_pre_execution_changes(
-        &self,
-        _block: &RecoveredBlock<ProviderBlock<Self::Provider>>,
-        _db: &mut StateCacheDb,
-    ) -> Result<(), Self::Error> {
-        // HL dynamic precompiles are EVM-local, so they must be installed on the actual
-        // execution EVM rather than through this DB/env-only hook.
-        Ok(())
-    }
-}
-
-/// The state block a call's read precompiles must come from, when it is not the EVM's own block.
-///
-/// `prepare_call_env` records the state block before applying block overrides, while the RPC EVM
-/// factory has already installed precompiles for the (possibly overridden) EVM block.
-pub(crate) fn pinned_state_block<B: revm::context::Block, S>(
-    rpc_state_block_number: Option<u64>,
-    evm_env: &reth_evm::EvmEnv<S, B>,
-) -> Option<u64> {
-    let evm_block: u64 = evm_env.block_env.number().saturating_to();
-    rpc_state_block_number.filter(|block| *block != evm_block)
 }
 
 /// Provider capabilities the read precompile lookups need.
@@ -444,13 +402,6 @@ where
         hl_extras_at(self.provider(), block)
     }
 
-    fn hl_call_precompiles(
-        &self,
-        block_number: u64,
-    ) -> Result<(HlExtras, Option<ScopedReadPrecompileForwarder>), ProviderError> {
-        hl_call_precompiles_at(self.provider(), block_number)
-    }
-
     fn hl_simulation_precompiles(
         &self,
         parent_block_number: u64,
@@ -473,27 +424,29 @@ impl<NetworkT> Default for HlEthApiBuilder<NetworkT> {
     }
 }
 
-impl<N, NetworkT> EthApiBuilder<N> for HlEthApiBuilder<NetworkT>
+impl<N> EthApiBuilder<N> for HlEthApiBuilder<Ethereum>
 where
-    N: FullNodeComponents<Types: NodeTypes<ChainSpec = HlChainSpec, Primitives = HlPrimitives>>
-        + RpcNodeCore<Primitives = PrimitivesTy<N::Types>, Evm = HlEvmConfig>,
-    HlEvmConfig: ConfigureEvm<NextBlockEnvCtx: BuildPendingEnv<HeaderTy<N::Types>>>,
-    NetworkT: RpcTypes,
-    HlRpcConvert<N, NetworkT>: RpcConvert<Network = NetworkT, Primitives = PrimitivesTy<N::Types>>,
-    HlEthApi<N, HlRpcConvert<N, NetworkT>>: FullEthApiServer<
-            Provider = <N as FullNodeTypes>::Provider,
-            Pool = <N as FullNodeComponents>::Pool,
+    N: FullNodeComponents<
+            Types: NodeTypes<ChainSpec = HlChainSpec, Primitives = HlPrimitives>,
+            Evm = HlEvmConfig,
+        >,
+    <HlEvmConfig as ConfigureEvm>::NextBlockEnvCtx: BuildPendingEnv<HeaderTy<N::Types>>,
+    HlRpcConvert<N, Ethereum>: RpcConvert<
+            Network = Ethereum,
+            Primitives = HlPrimitives,
+            Error = EthApiError,
+            Evm = HlEvmConfig,
         >,
 {
-    type EthApi = HlEthApi<N, HlRpcConvert<N, NetworkT>>;
+    type EthApi = HlEthApi<RpcNodeCoreFor<N>, HlRpcConvert<N, Ethereum>>;
 
     async fn build_eth_api(self, ctx: EthApiCtx<'_, N>) -> eyre::Result<Self::EthApi> {
         let provider = FullNodeComponents::provider(ctx.components);
         let rpc_converter =
             RpcConverter::new(EthReceiptConverter::<HlChainSpec>::new(provider.chain_spec()));
-        let evm_config = RpcNodeCore::evm_config(ctx.components).with_rpc_precompiles(Arc::new(
-            ProviderPrecompileSource { provider: provider.clone() },
-        ));
+        let evm_config = FullNodeComponents::evm_config(ctx.components).with_rpc_precompiles(
+            Arc::new(ProviderPrecompileSource { provider: provider.clone() }),
+        );
         let eth_api = ctx.eth_api_builder().with_rpc_converter(rpc_converter).build_inner();
 
         Ok(HlEthApi { inner: Arc::new(HlEthApiInner { eth_api, evm_config }) })
