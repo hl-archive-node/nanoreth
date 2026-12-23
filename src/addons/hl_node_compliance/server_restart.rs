@@ -3,12 +3,12 @@
 
 use std::net::SocketAddr;
 
-use jsonrpsee::server::ServerConfigBuilder;
-use reth_rpc_builder::{RpcServerHandle, config::RethRpcServerConfig};
+use jsonrpsee::server::{ServerConfigBuilder, middleware::rpc::RpcServiceBuilder};
+use reth_rpc_builder::{IpcRpcServiceBuilder, RpcServerHandle, config::RethRpcServerConfig};
 use reth_rpc_eth_types::EthSubscriptionIdProvider;
 use reth_rpc_layer::{AuthLayer, JwtAuthValidator, JwtSecret};
 
-use super::layer::HlComplianceLayer;
+use super::{layer::HlComplianceLayer, rpc_metrics::RpcMetricsLayer};
 
 /// Builds the [`AuthLayer`] that authenticates the regular RPC transports, mirroring
 /// `RpcServerConfig::maybe_jwt_layer`.
@@ -77,13 +77,19 @@ pub async fn restart_servers(
         tracing::debug!(target: "reth::cli", "Reapplying --rpc.jwtsecret to the restarted RPC servers");
     }
 
+    let metrics_enabled = rpc.rpc_metrics_enabled();
+
     let mut http_ws_handles = Vec::new();
 
     // Restart HTTP/WS servers with compliance middleware
     for (addr, module, cors, compression, http_only, label) in servers {
+        // Like reth, a server shared by HTTP and WS reports as `http`.
+        let transport = if http_only == Some(false) { "ws" } else { "http" };
+        let metrics = metrics_enabled.then(|| RpcMetricsLayer::new(&module, transport));
         let handle = start_http_server(
             addr,
             module,
+            metrics,
             hl_default,
             cors,
             compression,
@@ -102,8 +108,10 @@ pub async fn restart_servers(
     let ipc_handle = if let (Some(path), Some(methods)) = (ipc_endpoint, ipc_methods) {
         let mut module = jsonrpsee::RpcModule::new(());
         module.merge(methods).expect("no conflicts");
+        let metrics = metrics_enabled.then(|| RpcMetricsLayer::new(&module, "ipc"));
         let ipc_server = rpc
             .ipc_server_builder()
+            .set_rpc_middleware(IpcRpcServiceBuilder::new().option_layer(metrics))
             .set_id_provider(EthSubscriptionIdProvider::default())
             .build(path.clone());
         let handle = ipc_server.start(module).await.expect("failed to restart IPC server");
@@ -129,6 +137,7 @@ pub async fn restart_servers(
 async fn start_http_server(
     addr: SocketAddr,
     module: jsonrpsee::RpcModule<()>,
+    metrics: Option<RpcMetricsLayer>,
     hl_default: bool,
     cors: Option<tower_http::cors::CorsLayer>,
     compression: bool,
@@ -146,17 +155,19 @@ async fn start_http_server(
 
         // Layer order mirrors reth: CORS outermost so preflight `OPTIONS` requests — which
         // carry no `Authorization` header — are answered before authentication runs.
-        let mut builder = Server::builder().set_http_middleware(
-            tower::ServiceBuilder::new()
-                .option_layer(cors.clone())
-                .option_layer(maybe_jwt_layer(jwt_secret))
-                .layer(HlComplianceLayer::new(hl_default))
-                .option_layer(if compression {
-                    Some(reth_rpc_layer::CompressionLayer::new())
-                } else {
-                    None
-                }),
-        );
+        let mut builder = Server::builder()
+            .set_rpc_middleware(RpcServiceBuilder::new().option_layer(metrics.clone()))
+            .set_http_middleware(
+                tower::ServiceBuilder::new()
+                    .option_layer(cors.clone())
+                    .option_layer(maybe_jwt_layer(jwt_secret))
+                    .layer(HlComplianceLayer::new(hl_default))
+                    .option_layer(if compression {
+                        Some(reth_rpc_layer::CompressionLayer::new())
+                    } else {
+                        None
+                    }),
+            );
 
         let mut config =
             server_config.clone().set_id_provider(EthSubscriptionIdProvider::default());
