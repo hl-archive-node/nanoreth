@@ -1,0 +1,258 @@
+From 11fbe7f352942b9722040b885ced4b356ff64549 Mon Sep 17 00:00:00 2001
+From: sprites0 <199826320+sprites0@users.noreply.github.com>
+Date: Sun, 26 Jul 2026 07:52:43 +0000
+Subject: [PATCH 1/2] hl: drop state root verification
+
+HyperEVM headers carry a zero state root, so there is nothing to verify
+a computed root against. Every comparison against the header root is
+removed rather than made conditional -- this fork only serves HL.
+
+The trie is still built and persisted; only the checks are dropped.
+
+(cherry picked from commit c8db7d76d44e4d764a96227bad2b75aeb366b77a)
+(cherry picked from commit 5740a98eaf4fc56440ada64de588dfe9d6043fb3)
+---
+ .../engine/tree/src/tree/payload_validator.rs | 25 ++------
+ .../tree/src/tree/state_root_strategy/mod.rs  | 58 +++++++------------
+ crates/stages/stages/src/stages/merkle.rs     | 26 +++------
+ crates/storage/db-common/src/init.rs          | 25 ++------
+ 4 files changed, 40 insertions(+), 94 deletions(-)
+
+diff --git a/crates/engine/tree/src/tree/payload_validator.rs b/crates/engine/tree/src/tree/payload_validator.rs
+index 276238f0f..295713263 100644
+--- a/crates/engine/tree/src/tree/payload_validator.rs
++++ b/crates/engine/tree/src/tree/payload_validator.rs
+@@ -149,7 +149,7 @@ use reth_payload_primitives::{
+     PayloadTypes,
+ };
+ use reth_primitives_traits::{
+-    AlloyBlockHeader, BlockBody, BlockTy, FastInstant as Instant, GotExpected, NodePrimitives,
++    AlloyBlockHeader, BlockBody, BlockTy, FastInstant as Instant, NodePrimitives,
+     RecoveredBlock, SealedBlock, SealedHeader, SignerRecoverable, TxTy,
+ };
+ use reth_provider::{
+@@ -875,26 +875,9 @@ where
+             .record_state_root_gas_bucket(block.header().gas_used(), root_elapsed.as_secs_f64());
+         debug!(target: "engine::tree::payload_validator", ?root_elapsed, "Calculated state root");
+ 
+-        // ensure state root matches
+-        if state_root != block.header().state_root() {
+-            // call post-block hook
+-            self.on_invalid_block(
+-                &parent_block,
+-                &block,
+-                &output,
+-                Some((&trie_output, state_root)),
+-                ctx.state_mut(),
+-            );
+-            let block_state_root = block.header().state_root();
+-            return Err(InsertBlockError::new(
+-                block.into_sealed_block(),
+-                ConsensusError::BodyStateRootDiff(
+-                    GotExpected { got: state_root, expected: block_state_root }.into(),
+-                )
+-                .into(),
+-            )
+-            .into())
+-        }
++        // hl: HyperEVM headers carry a zero state root, so there is nothing to compare the
++        // computed root against. The upstream mismatch check is removed.
++        let _ = state_root;
+ 
+         let timing_stats = state_provider_stats.filter(|_| slow_block_enabled).map(|stats| {
+             self.calculate_timing_stats(
+diff --git a/crates/engine/tree/src/tree/state_root_strategy/mod.rs b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
+index 15db386c7..05aa38f5e 100644
+--- a/crates/engine/tree/src/tree/state_root_strategy/mod.rs
++++ b/crates/engine/tree/src/tree/state_root_strategy/mod.rs
+@@ -1129,33 +1129,24 @@ where
+             .with_hashed_state(Some(hashed_state)))
+     }
+ 
+-    /// Converts a task outcome into a job outcome, recomputing serially when the task returned
+-    /// a root that does not match the block header. A state-root-task bug then costs latency
+-    /// instead of marking a valid block invalid; if the serial root also mismatches, validation
+-    /// rejects the block.
++    /// Converts a task outcome into a job outcome.
++    ///
++    /// hl: upstream compares the task root against the block header and recomputes serially on a
++    /// mismatch. HyperEVM headers carry a zero state root, so that comparison would never match
++    /// and would force a serial recomputation on every block; the task result is taken as-is.
+     fn verified_sparse_outcome(
+         &self,
+         block: &RecoveredBlock<N::Block>,
+-        output: &BlockExecutionOutput<N::Receipt>,
+         outcome: StateRootComputeOutcome,
+     ) -> ProviderResult<StateRootJobOutcome> {
+         let outcome = StateRootJobOutcome::new(outcome.state_root, outcome.trie_updates);
+-        if outcome.state_root == block.header().state_root() {
+-            publish_sparse_trie(
+-                &self.pending_trie_rx,
+-                &self.overlay_manager,
+-                block.hash(),
+-                outcome.state_root,
+-            );
+-            return Ok(outcome)
+-        }
+-        warn!(
+-            target: "engine::tree::state_root_strategy",
+-            state_root = ?outcome.state_root,
+-            block_state_root = ?block.header().state_root(),
+-            "State root task returned incorrect state root, recomputing serially"
++        publish_sparse_trie(
++            &self.pending_trie_rx,
++            &self.overlay_manager,
++            block.hash(),
++            outcome.state_root,
+         );
+-        self.compute_serial(output)
++        Ok(outcome)
+     }
+ }
+ 
+@@ -1183,7 +1174,7 @@ where
+     ) -> ProviderResult<StateRootJobOutcome> {
+         if self.timeout.is_none() {
+             return match self.handle.state_root() {
+-                Ok(outcome) => self.verified_sparse_outcome(block, &output, outcome),
++                Ok(outcome) => self.verified_sparse_outcome(block, outcome),
+                 Err(err) => {
+                     debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
+                     self.compute_serial(&output)
+@@ -1194,7 +1185,7 @@ where
+         let timeout = self.timeout.expect("checked above");
+         let task_rx = self.handle.take_state_root_rx();
+         let fallback_rx = match task_rx.recv_timeout(timeout) {
+-            Ok(Ok(outcome)) => return self.verified_sparse_outcome(block, &output, outcome),
++            Ok(Ok(outcome)) => return self.verified_sparse_outcome(block, outcome),
+             Ok(Err(err)) => {
+                 debug!(target: "engine::tree::state_root_strategy", %err, "State root task failed, falling back to serial root");
+                 self.serial_fallback(output)?
+@@ -1212,23 +1203,16 @@ where
+ 
+         loop {
+             if let Ok(Ok(outcome)) = task_rx.try_recv() {
++                // hl: the header state root is always zero, so the task result cannot be
++                // checked against it and is accepted as-is.
+                 let outcome = StateRootJobOutcome::new(outcome.state_root, outcome.trie_updates);
+-                if outcome.state_root == block.header().state_root() {
+-                    publish_sparse_trie(
+-                        &self.pending_trie_rx,
+-                        &self.overlay_manager,
+-                        block.hash(),
+-                        outcome.state_root,
+-                    );
+-                    return Ok(outcome)
+-                }
+-                // A wrong task root falls through to the serial fallback already racing below.
+-                warn!(
+-                    target: "engine::tree::state_root_strategy",
+-                    state_root = ?outcome.state_root,
+-                    block_state_root = ?block.header().state_root(),
+-                    "State root task returned incorrect state root, using serial fallback"
++                publish_sparse_trie(
++                    &self.pending_trie_rx,
++                    &self.overlay_manager,
++                    block.hash(),
++                    outcome.state_root,
+                 );
++                return Ok(outcome)
+             }
+ 
+             match fallback_rx.try_recv() {
+diff --git a/crates/stages/stages/src/stages/merkle.rs b/crates/stages/stages/src/stages/merkle.rs
+index 5c7b7729b..1f145ce65 100644
+--- a/crates/stages/stages/src/stages/merkle.rs
++++ b/crates/stages/stages/src/stages/merkle.rs
+@@ -1,18 +1,17 @@
+ use alloy_consensus::BlockHeader;
+ use alloy_primitives::{BlockNumber, Sealable, B256};
+ use reth_codecs::Compact;
+-use reth_consensus::ConsensusError;
+ use reth_db_api::{
+     tables,
+     transaction::{DbTx, DbTxMut},
+ };
+-use reth_primitives_traits::{GotExpected, SealedHeader};
++use reth_primitives_traits::SealedHeader;
+ use reth_provider::{
+     ChangeSetReader, DBProvider, HeaderProvider, ProviderError, StageCheckpointReader,
+     StageCheckpointWriter, StatsReader, StorageChangeSetReader, StorageSettingsCache, TrieWriter,
+ };
+ use reth_stages_api::{
+-    BlockErrorKind, EntitiesCheckpoint, ExecInput, ExecOutput, MerkleCheckpoint, Stage,
++    EntitiesCheckpoint, ExecInput, ExecOutput, MerkleCheckpoint, Stage,
+     StageCheckpoint, StageError, StageId, StorageRootMerkleCheckpoint, UnwindInput, UnwindOutput,
+ };
+ use reth_trie::{IntermediateStateRootState, StateRoot, StateRootProgress, StoredSubNode};
+@@ -446,23 +445,16 @@ where
+ }
+ 
+ /// Check that the computed state root matches the root in the expected header.
++///
++/// hl: HyperEVM headers carry a zero state root, so there is nothing to validate against and this
++/// is a no-op. The trie is still built; only the comparison is dropped.
+ #[inline]
+ fn validate_state_root<H: BlockHeader + Sealable + Debug>(
+-    got: B256,
+-    expected: SealedHeader<H>,
+-    target_block: BlockNumber,
++    _got: B256,
++    _expected: SealedHeader<H>,
++    _target_block: BlockNumber,
+ ) -> Result<(), StageError> {
+-    if got == expected.state_root() {
+-        Ok(())
+-    } else {
+-        error!(target: "sync::stages::merkle", ?target_block, ?got, ?expected, "Failed to verify block state root! {INVALID_STATE_ROOT_ERROR_MESSAGE}");
+-        Err(StageError::Block {
+-            error: BlockErrorKind::Validation(ConsensusError::BodyStateRootDiff(
+-                GotExpected { got, expected: expected.state_root() }.into(),
+-            )),
+-            block: Box::new(expected.block_with_parent()),
+-        })
+-    }
++    Ok(())
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/storage/db-common/src/init.rs b/crates/storage/db-common/src/init.rs
+index 2afb8a649..a0284b1e0 100644
+--- a/crates/storage/db-common/src/init.rs
++++ b/crates/storage/db-common/src/init.rs
+@@ -611,26 +611,13 @@ where
+         provider_rw.commit()?;
+     }
+ 
+-    // compute and compare state root
++    // compute the state root
++    //
++    // hl: the HyperEVM state dump has a zero expected root, so upstream's comparison against it
++    // is dropped; the trie is still computed and persisted.
+     let computed_state_root = compute_state_root_chunked(provider_factory)?;
+-    if computed_state_root == expected_state_root {
+-        info!(target: "reth::cli",
+-            ?computed_state_root,
+-            "Computed state root matches state root in state dump"
+-        );
+-    } else {
+-        error!(target: "reth::cli",
+-            ?computed_state_root,
+-            ?expected_state_root,
+-            "Computed state root does not match state root in state dump"
+-        );
+-
+-        return Err(InitStorageError::StateRootMismatch(GotExpected {
+-            got: computed_state_root,
+-            expected: expected_state_root,
+-        })
+-        .into())
+-    }
++    let _ = expected_state_root;
++    info!(target: "reth::cli", ?computed_state_root, "Computed state root from state dump");
+ 
+     // insert sync stages for stages that require state
+     {
+-- 
+2.43.0
+

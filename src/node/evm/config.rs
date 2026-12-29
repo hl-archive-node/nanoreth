@@ -1,50 +1,46 @@
 use super::{
     ScopedReadPrecompileForwarder,
-    executor::{HlBlockExecutor, HlTxResult},
+    executor::{HlBlockExecutor, is_system_transaction},
     factory::{HlEvmFactory, RpcPrecompileSource},
 };
 use crate::{
     HlBlock, HlBlockBody, HlHeader, HlPrimitives,
-    chainspec::HlChainSpec,
-    evm::{spec::HlSpecId, transaction::HlTxEnv},
+    chainspec::{HlChainSpec, MAINNET_CHAIN_ID},
+    evm::{
+        spec::HlSpecId,
+        types::{HlBlockEnvExt, HlEvmTypes, NON_PLACEHOLDER_BLOCK_HASH_HEIGHT},
+    },
     hardforks::HlHardforks,
     node::{
-        evm::{executor::is_system_transaction, receipt_builder::RethReceiptBuilder},
+        evm::{HlEvm, receipt_builder::RethReceiptBuilder},
         primitives::{BlockBody, TransactionSigned},
         rpc::engine_api::validator::HlExecutionData,
         types::HlExtras,
     },
 };
 use alloy_consensus::{BlockHeader, EMPTY_OMMER_ROOT_HASH, Header, Transaction as _, TxReceipt};
-use alloy_eips::{Encodable2718, eip4895::Withdrawals, merge::BEACON_NONCE};
-use alloy_primitives::{Log, U256};
-use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
+use alloy_eips::{Encodable2718, eip4895::Withdrawals, eip7840::BlobParams, merge::BEACON_NONCE};
+use alloy_primitives::{B256, U256};
+use evm2::{EvmFeatures, env::BlockEnvExt, evm::DynDatabase};
+use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_ethereum_primitives::Receipt;
 use reth_evm::{
-    ConfigureEngineEvm, ConfigureEvm, EvmEnv, EvmEnvFor, EvmFactory, ExecutableTxIterator,
-    ExecutionCtxFor, FromRecoveredTx, FromTxWithEncoded, IntoTxEnv, NextBlockEnvAttributes,
-    block::{BlockExecutionError, BlockExecutorFactory, StateDB},
-    eth::{EthBlockExecutionCtx, receipt_builder::ReceiptBuilder},
-    execute::{BlockAssembler, BlockAssemblerInput},
-    precompiles::PrecompilesMap,
+    BlockAssembler, BlockAssemblerInput, BlockExecutionError, BlockExecutorFactory,
+    ConfigureEngineEvm, ConfigureEvm, EvmEnv, EvmEnvFor, ExecutableTxIterator, ExecutionCtxFor,
+    NextBlockEnvAttributes,
 };
-use reth_evm_ethereum::EthBlockAssembler;
+use reth_evm_ethereum::{EthBlockExecutionCtx, EthEvmEnv};
 use reth_payload_primitives::NewPayloadError;
-use reth_primitives_traits::{BlockTy, HeaderTy, SealedBlock, SealedHeader, logs_bloom};
-use reth_primitives_traits::{SignerRecoverable, WithEncoded, proofs};
-use reth_provider::BlockExecutionResult;
-use revm::context::Block as _;
-use revm::{
-    Inspector,
-    context::{BlockEnv, CfgEnv, TxEnv},
-    context_interface::block::BlobExcessGasAndPrice,
-    primitives::hardfork::SpecId,
+use reth_primitives_traits::{
+    BlockTy, HeaderTy, SealedBlock, SealedHeader, SignerRecoverable, WithEncoded, logs_bloom,
+    proofs,
 };
+use reth_provider::BlockExecutionResult;
 use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 #[derive(Debug, Clone)]
 pub struct HlBlockAssembler {
-    inner: EthBlockAssembler<HlChainSpec>,
+    chain_spec: Arc<HlChainSpec>,
 }
 
 impl<F> BlockAssembler<F> for HlBlockAssembler
@@ -53,7 +49,7 @@ where
             ExecutionCtx<'a> = HlBlockExecutionCtx<'a>,
             Transaction = TransactionSigned,
             Receipt = Receipt,
-        >,
+        > + 'static,
 {
     type Block = HlBlock;
 
@@ -61,8 +57,8 @@ where
         &self,
         input: BlockAssemblerInput<'_, '_, F, HlHeader>,
     ) -> Result<Self::Block, BlockExecutionError> {
-        // TODO: Copy of EthBlockAssembler::assemble_block
-        let inner = &self.inner;
+        // Adapted from `EthBlockAssembler::assemble_block`.
+        let chain_spec = &self.chain_spec;
         let BlockAssemblerInput {
             evm_env,
             execution_ctx: ctx,
@@ -73,10 +69,11 @@ where
             block_access_list_hash,
             ..
         } = input;
+        let block = evm_env.block_env();
 
-        let timestamp = evm_env.block_env.timestamp().saturating_to();
+        let timestamp: u64 = block.timestamp.saturating_to();
 
-        // Filter out system tx receipts
+        // System transactions and their receipts are not committed to by the roots.
         let transactions_for_root: Vec<_> =
             transactions.iter().filter(|t| !is_system_transaction(t)).cloned().collect();
         let receipts_for_root: Vec<_> =
@@ -86,54 +83,48 @@ where
         let receipts_root = Receipt::calculate_receipt_root_no_memo(&receipts_for_root);
         let logs_bloom = logs_bloom(receipts.iter().flat_map(|r| r.logs()));
 
-        let withdrawals = inner
-            .chain_spec
+        let withdrawals = chain_spec
             .is_shanghai_active_at_timestamp(timestamp)
             .then(|| ctx.ctx.withdrawals.map(|w| w.into_owned()).unwrap_or_default());
 
         let withdrawals_root = withdrawals.as_deref().map(proofs::calculate_withdrawals_root);
-        let requests_hash = inner
-            .chain_spec
-            .is_prague_active_at_timestamp(timestamp)
-            .then(|| requests.requests_hash());
+        let requests_hash =
+            chain_spec.is_prague_active_at_timestamp(timestamp).then(|| requests.requests_hash());
 
         let mut excess_blob_gas = None;
         let mut blob_gas_used = None;
 
         // only determine cancun fields when active
-        if inner.chain_spec.is_cancun_active_at_timestamp(timestamp) {
+        if chain_spec.is_cancun_active_at_timestamp(timestamp) {
             blob_gas_used =
                 Some(transactions.iter().map(|tx| tx.blob_gas_used().unwrap_or_default()).sum());
-            excess_blob_gas = if inner.chain_spec.is_cancun_active_at_timestamp(parent.timestamp) {
+            excess_blob_gas = if chain_spec.is_cancun_active_at_timestamp(parent.timestamp) {
                 parent.maybe_next_block_excess_blob_gas(
-                    inner.chain_spec.blob_params_at_timestamp(timestamp),
+                    chain_spec.blob_params_at_timestamp(timestamp),
                 )
             } else {
                 // for the first post-fork block, both parent.blob_gas_used and
                 // parent.excess_blob_gas are evaluated as 0
-                Some(
-                    alloy_eips::eip7840::BlobParams::cancun()
-                        .next_block_excess_blob_gas_osaka(0, 0, 0),
-                )
+                Some(BlobParams::cancun().next_block_excess_blob_gas_osaka(0, 0, 0))
             };
         }
 
         let header = Header {
             parent_hash: ctx.ctx.parent_hash,
             ommers_hash: EMPTY_OMMER_ROOT_HASH,
-            beneficiary: evm_env.block_env.beneficiary(),
+            beneficiary: block.beneficiary,
             state_root,
             transactions_root,
             receipts_root,
             withdrawals_root,
             logs_bloom,
             timestamp,
-            mix_hash: evm_env.block_env.prevrandao().unwrap_or_default(),
+            mix_hash: B256::from(block.prevrandao),
             nonce: BEACON_NONCE.into(),
-            base_fee_per_gas: Some(evm_env.block_env.basefee()),
-            number: evm_env.block_env.number().saturating_to(),
-            gas_limit: evm_env.block_env.gas_limit(),
-            difficulty: evm_env.block_env.difficulty(),
+            base_fee_per_gas: Some(block.basefee.saturating_to()),
+            number: block.number.saturating_to(),
+            gas_limit: block.gas_limit.saturating_to(),
+            difficulty: block.difficulty,
             gas_used: *gas_used,
             extra_data: ctx.ctx.extra_data.clone(),
             parent_beacon_block_root: ctx.ctx.parent_beacon_block_root,
@@ -165,35 +156,32 @@ where
 }
 
 impl HlBlockAssembler {
-    pub fn new(chain_spec: Arc<HlChainSpec>) -> Self {
-        Self { inner: EthBlockAssembler::new(chain_spec) }
+    pub const fn new(chain_spec: Arc<HlChainSpec>) -> Self {
+        Self { chain_spec }
     }
 }
 
-/// Ethereum-related EVM configuration.
+/// HyperEVM EVM configuration.
 #[derive(Debug, Clone)]
 pub struct HlEvmConfig {
     /// Inner [`HlBlockExecutorFactory`].
-    pub executor_factory:
-        HlBlockExecutorFactory<RethReceiptBuilder, Arc<HlChainSpec>, HlEvmFactory>,
-    /// Ethereum block assembler.
+    pub executor_factory: HlBlockExecutorFactory,
+    /// HyperEVM block assembler.
     pub block_assembler: HlBlockAssembler,
 }
 
 impl HlEvmConfig {
-    /// Creates a new Ethereum EVM configuration with the given chain spec.
+    /// Creates a new HyperEVM EVM configuration with the given chain spec.
     pub fn new(chain_spec: Arc<HlChainSpec>) -> Self {
         Self::hl(chain_spec)
     }
 
-    /// Creates a new Ethereum EVM configuration.
+    /// Creates a new HyperEVM EVM configuration.
     pub fn hl(chain_spec: Arc<HlChainSpec>) -> Self {
         Self::new_with_evm_factory(chain_spec, HlEvmFactory::default())
     }
-}
 
-impl HlEvmConfig {
-    /// Creates a new Ethereum EVM configuration with the given chain spec and EVM factory.
+    /// Creates a new HyperEVM EVM configuration with the given chain spec and EVM factory.
     pub fn new_with_evm_factory(chain_spec: Arc<HlChainSpec>, evm_factory: HlEvmFactory) -> Self {
         Self {
             block_assembler: HlBlockAssembler::new(chain_spec.clone()),
@@ -218,44 +206,88 @@ impl HlEvmConfig {
             HlEvmFactory::with_rpc_precompiles(source),
         )
     }
+
+    /// Builds the EVM environment for a block at `number` with the given header fields.
+    fn hl_evm_env(&self, header: &impl BlockHeader) -> EthEvmEnv<HlEvmTypes> {
+        let chain_spec = self.chain_spec();
+        let number = header.number();
+        let spec = hl_spec_by_block_number(chain_spec.clone(), number);
+        let blob_params = chain_spec.blob_params_at_timestamp(header.timestamp());
+
+        let mut version = evm2::Version::new(spec.into());
+        version.chain_id = chain_spec.chain().id();
+        if let Some(blob_params) = &blob_params {
+            version.max_blobs_per_tx = blob_params.max_blobs_per_tx as usize;
+        }
+        // System transactions pay no gas and are sent from system addresses.
+        version.features.remove(EvmFeatures::BASE_FEE_CHECK);
+        version.features.remove(EvmFeatures::EIP3607);
+
+        let blob_basefee = header
+            .excess_blob_gas()
+            .zip(blob_params)
+            .map_or(0, |(excess_blob_gas, params)| params.calc_blob_fee(excess_blob_gas));
+
+        let block = BlockEnvExt {
+            number: U256::from(number),
+            beneficiary: header.beneficiary(),
+            timestamp: U256::from(header.timestamp()),
+            gas_limit: U256::from(header.gas_limit()),
+            basefee: U256::from(header.base_fee_per_gas().unwrap_or_default()),
+            // HL specs are all post-merge.
+            difficulty: U256::ZERO,
+            prevrandao: header
+                .mix_hash()
+                .map(|hash| U256::from_be_bytes(hash.0))
+                .unwrap_or_default(),
+            blob_basefee: U256::from(blob_basefee),
+            slot_num: U256::ZERO,
+            ext: HlBlockEnvExt {
+                placeholder_blockhash: chain_spec.chain().id() == MAINNET_CHAIN_ID &&
+                    number < NON_PLACEHOLDER_BLOCK_HASH_HEIGHT,
+                rpc_state_block_number: None,
+            },
+            _non_exhaustive: (),
+        };
+        EthEvmEnv::new_with_version(spec, block, version)
+    }
 }
 
-/// Ethereum block executor factory.
+/// HyperEVM block executor factory.
 #[derive(Debug, Clone, Default)]
-pub struct HlBlockExecutorFactory<
-    R = RethReceiptBuilder,
-    Spec = Arc<HlChainSpec>,
-    EvmFactory = HlEvmFactory,
-> {
+pub struct HlBlockExecutorFactory {
     /// Receipt builder.
-    receipt_builder: R,
+    receipt_builder: RethReceiptBuilder,
     /// Chain specification.
-    spec: Spec,
+    spec: Arc<HlChainSpec>,
     /// EVM factory.
-    evm_factory: EvmFactory,
+    evm_factory: HlEvmFactory,
 }
 
-impl<R, Spec, EvmFactory> HlBlockExecutorFactory<R, Spec, EvmFactory> {
-    /// Creates a new [`HlBlockExecutorFactory`] with the given spec, [`EvmFactory`], and
-    /// [`ReceiptBuilder`].
-    pub const fn new(receipt_builder: R, spec: Spec, evm_factory: EvmFactory) -> Self {
+impl HlBlockExecutorFactory {
+    /// Creates a new [`HlBlockExecutorFactory`].
+    pub const fn new(
+        receipt_builder: RethReceiptBuilder,
+        spec: Arc<HlChainSpec>,
+        evm_factory: HlEvmFactory,
+    ) -> Self {
         Self { receipt_builder, spec, evm_factory }
     }
 
     /// Exposes the receipt builder.
-    pub const fn receipt_builder(&self) -> &R {
+    pub const fn receipt_builder(&self) -> &RethReceiptBuilder {
         &self.receipt_builder
     }
 
     /// Exposes the chain specification.
-    pub const fn spec(&self) -> &Spec {
+    pub const fn spec(&self) -> &Arc<HlChainSpec> {
         &self.spec
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct HlBlockExecutionCtx<'a> {
-    ctx: EthBlockExecutionCtx<'a>,
+    pub(crate) ctx: EthBlockExecutionCtx<'a>,
     pub extras: HlExtras,
     /// Resolves read precompile inputs that `extras` did not record.
     ///
@@ -280,40 +312,36 @@ impl HlBlockExecutionCtx<'_> {
     }
 }
 
-impl<R, Spec, EvmF> BlockExecutorFactory for HlBlockExecutorFactory<R, Spec, EvmF>
-where
-    R: ReceiptBuilder<Transaction = TransactionSigned, Receipt: TxReceipt<Log = Log>>,
-    Spec: EthereumHardforks + HlHardforks + EthChainSpec + Hardforks + Clone,
-    EvmF: EvmFactory<
-            Tx: FromRecoveredTx<TransactionSigned> + FromTxWithEncoded<TransactionSigned>,
-            Precompiles = PrecompilesMap,
-        >,
-    R::Transaction: From<TransactionSigned> + Clone,
-    Self: 'static,
-    HlTxEnv<TxEnv>: IntoTxEnv<<EvmF as EvmFactory>::Tx>,
-{
-    type EvmFactory = EvmF;
-    type ExecutionCtx<'a> = HlBlockExecutionCtx<'a>;
+impl BlockExecutorFactory for HlBlockExecutorFactory {
+    type EvmFactory = HlEvmFactory;
+    type EvmTypes = HlEvmTypes;
     type Transaction = TransactionSigned;
-    type Receipt = R::Receipt;
-    type TxExecutionResult = HlTxResult<<EvmF as EvmFactory>::HaltReason>;
-    type Executor<'a, DB: StateDB, I: Inspector<EvmF::Context<DB>>> =
-        HlBlockExecutor<'a, EvmF::Evm<DB, I>, Spec, &'a R>;
+    type Receipt = Receipt;
+    type Evm<'a> = HlEvm<'a>;
+    type EvmEnv = EthEvmEnv<HlEvmTypes>;
+    type ExecutionCtx<'a> = HlBlockExecutionCtx<'a>;
+    type Executor<'a> = HlBlockExecutor<'a, &'a RethReceiptBuilder>;
+
+    fn create_executor<'a>(
+        &'a self,
+        evm: Self::Evm<'a>,
+        ctx: Self::ExecutionCtx<'a>,
+    ) -> Self::Executor<'a>
+    where
+        Self: 'a,
+    {
+        HlBlockExecutor::new(evm, ctx, &self.receipt_builder)
+    }
 
     fn evm_factory(&self) -> &Self::EvmFactory {
         &self.evm_factory
     }
 
-    fn create_executor<'a, DB, I>(
-        &'a self,
-        evm: EvmF::Evm<DB, I>,
-        ctx: Self::ExecutionCtx<'a>,
-    ) -> Self::Executor<'a, DB, I>
+    fn evm_with_env<'a, DB>(&self, db: DB, evm_env: Self::EvmEnv) -> Self::Evm<'a>
     where
-        DB: StateDB,
-        I: Inspector<EvmF::Context<DB>>,
+        DB: DynDatabase + 'a,
     {
-        HlBlockExecutor::new(evm, ctx, self.spec().clone(), self.receipt_builder())
+        self.evm_factory.build_evm(db, evm_env)
     }
 }
 
@@ -327,110 +355,52 @@ where
     type Error = Infallible;
     type NextBlockEnvCtx = NextBlockEnvAttributes;
     type BlockExecutorFactory = HlBlockExecutorFactory;
-    type BlockAssembler = Self;
+    type BlockAssembler = HlBlockAssembler;
 
     fn block_executor_factory(&self) -> &Self::BlockExecutorFactory {
         &self.executor_factory
     }
 
     fn block_assembler(&self) -> &Self::BlockAssembler {
-        self
+        &self.block_assembler
     }
 
-    fn evm_env(&self, header: &HlHeader) -> Result<EvmEnv<HlSpecId>, Self::Error> {
-        let blob_params = self.chain_spec().blob_params_at_timestamp(header.timestamp);
-        let spec = revm_spec_by_timestamp_and_block_number(
-            self.chain_spec().clone(),
-            header.timestamp(),
-            header.number(),
-        );
-
-        // configure evm env based on parent block
-        let mut cfg_env = CfgEnv::new()
-            .with_chain_id(self.chain_spec().chain().id())
-            .with_spec_and_mainnet_gas_params(spec);
-        if let Some(blob_params) = &blob_params {
-            cfg_env.set_max_blobs_per_tx(blob_params.max_blobs_per_tx);
-        }
-
-        // TODO: enable only for system transactions
-        cfg_env.disable_base_fee = true;
-        cfg_env.disable_eip3607 = true;
-
-        // derive the EIP-4844 blob fees from the header's `excess_blob_gas` and the current
-        // blobparams
-        let blob_excess_gas_and_price =
-            header.excess_blob_gas.zip(blob_params).map(|(excess_blob_gas, params)| {
-                let blob_gasprice = params.calc_blob_fee(excess_blob_gas);
-                BlobExcessGasAndPrice { excess_blob_gas, blob_gasprice }
-            });
-
-        let eth_spec = spec.into_eth_spec();
-
-        let block_env = BlockEnv {
-            number: U256::from(header.number()),
-            beneficiary: header.beneficiary(),
-            timestamp: U256::from(header.timestamp()),
-            difficulty: if eth_spec >= SpecId::MERGE { U256::ZERO } else { header.difficulty() },
-            prevrandao: if eth_spec >= SpecId::MERGE { header.mix_hash() } else { None },
-            gas_limit: header.gas_limit(),
-            basefee: header.base_fee_per_gas().unwrap_or_default(),
-            blob_excess_gas_and_price,
-            slot_num: 0,
-        };
-
-        Ok(EvmEnv { cfg_env, block_env })
+    fn evm_env(&self, header: &HlHeader) -> Result<EvmEnvFor<Self>, Self::Error> {
+        Ok(self.hl_evm_env(header))
     }
 
     fn next_evm_env(
         &self,
         parent: &HlHeader,
         attributes: &Self::NextBlockEnvCtx,
-    ) -> Result<EvmEnv<HlSpecId>, Self::Error> {
-        // ensure we're not missing any timestamp based hardforks
-        let spec_id = revm_spec_by_timestamp_and_block_number(
-            self.chain_spec().clone(),
-            attributes.timestamp,
-            parent.number() + 1,
-        );
-
-        // configure evm env based on parent block
-        let cfg_env = CfgEnv::new()
-            .with_chain_id(self.chain_spec().chain().id())
-            .with_spec_and_mainnet_gas_params(spec_id);
-
-        // if the parent block did not have excess blob gas (i.e. it was pre-cancun), but it is
-        // cancun now, we need to set the excess blob gas to the default value(0)
-        let blob_excess_gas_and_price = spec_id
-            .into_eth_spec()
-            .is_enabled_in(SpecId::CANCUN)
-            .then_some(BlobExcessGasAndPrice { excess_blob_gas: 0, blob_gasprice: 0 });
-
-        let basefee = parent.next_block_base_fee(
+    ) -> Result<EvmEnvFor<Self>, Self::Error> {
+        let base_fee = parent.next_block_base_fee(
             self.chain_spec().base_fee_params_at_timestamp(attributes.timestamp),
         );
-
-        let block_env = BlockEnv {
-            number: U256::from(parent.number() + 1),
+        let header = Header {
             beneficiary: attributes.suggested_fee_recipient,
-            timestamp: U256::from(attributes.timestamp),
-            difficulty: U256::ZERO,
-            prevrandao: Some(attributes.prev_randao),
+            timestamp: attributes.timestamp,
+            number: parent.number() + 1,
             gas_limit: attributes.gas_limit,
-            // calculate basefee based on parent block's gas usage
-            basefee: basefee.unwrap_or_default(),
-            // calculate excess gas based on parent block's blob gas usage
-            blob_excess_gas_and_price,
-            slot_num: 0,
+            base_fee_per_gas: base_fee,
+            mix_hash: attributes.prev_randao,
+            ..Default::default()
         };
-
-        Ok(EvmEnv { cfg_env, block_env })
+        // HyperEVM carries no blobs; the next block's blob fee is zero.
+        let mut env = self.hl_evm_env(&header);
+        // A locally built block holds no system transactions, so it keeps the checks that
+        // `hl_evm_env` lifts for them.
+        env.version.features.insert(EvmFeatures::BASE_FEE_CHECK | EvmFeatures::EIP3607);
+        Ok(env)
     }
 
     fn context_for_block<'a>(
         &self,
         block: &'a SealedBlock<BlockTy<Self::Primitives>>,
-    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error> {
+    ) -> Result<ExecutionCtxFor<'a, Self>, Self::Error>
+    where
+        Self: 'a,
+    {
         let block_body = block.body();
         Ok(HlBlockExecutionCtx {
             ctx: EthBlockExecutionCtx {
@@ -525,12 +495,8 @@ impl ConfigureEngineEvm<HlExecutionData> for HlEvmConfig {
     }
 }
 
-/// Map the latest active hardfork at the given timestamp or block number to a [`HlSpecId`].
-pub fn revm_spec_by_timestamp_and_block_number(
-    chain_spec: impl HlHardforks,
-    _timestamp: u64,
-    block_number: u64,
-) -> HlSpecId {
+/// Map the latest active hardfork at the given block number to a [`HlSpecId`].
+pub fn hl_spec_by_block_number(chain_spec: impl HlHardforks, block_number: u64) -> HlSpecId {
     if chain_spec.is_hl_v2_active_at_block(block_number) { HlSpecId::V2 } else { HlSpecId::V1 }
 }
 
@@ -541,13 +507,15 @@ mod tests {
         chainspec::parser::chain_value_parser,
         node::evm::mrb::{self, TEST_ACTIVATION_BLOCK},
     };
-    use alloy_primitives::{Address, Bytes, TxKind, address, bytes, hex};
-    use reth_evm::Evm;
-    use revm::{
+    use alloy_consensus::TxLegacy;
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, address, bytes, hex};
+    use evm2::{
         bytecode::Bytecode,
-        database::{CacheDB, EmptyDB},
-        state::AccountInfo,
+        ethereum::TxEnvelope,
+        evm::{AccountInfo, InMemoryDB},
     };
+    use reth_evm::Evm;
+    use reth_primitives_traits::Recovered;
 
     const CALLER: Address = address!("0x00000000000000000000000000000000000c0de1");
     const VERIFIER: Address = address!("0x00000000000000000000000000000000000c0de2");
@@ -571,30 +539,29 @@ mod tests {
         };
         let env = evm_config.evm_env(&header).unwrap();
 
-        let mut db = CacheDB::new(EmptyDB::default());
+        let mut db = InMemoryDB::default();
         db.insert_account_info(
-            VERIFIER,
-            AccountInfo {
-                code: Some(Bytecode::new_raw(FIXED_GAS_ECRECOVER_CALLER)),
-                ..Default::default()
-            },
+            &VERIFIER,
+            AccountInfo::default().with_code(Bytecode::new_raw(FIXED_GAS_ECRECOVER_CALLER)),
         );
-        let mut evm = evm_config.evm_factory().create_evm(db, env);
+        let mut evm = evm_config.evm_with_env(db, env);
         let input = hex!(
             "456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3000000000000000000000000000000000000000000000000000000000000001c9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac80388256084f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada"
         );
-        let tx = TxEnv {
-            caller: CALLER,
-            kind: TxKind::Call(VERIFIER),
-            data: Bytes::copy_from_slice(&input),
-            gas_limit: 1_000_000,
+        let tx = TxLegacy {
             chain_id: Some(evm_config.chain_spec().chain().id()),
+            to: TxKind::Call(VERIFIER),
+            input: Bytes::copy_from_slice(&input),
+            gas_limit: 1_000_000,
             ..Default::default()
         };
-        let result = evm.transact(HlTxEnv::new(tx)).unwrap().result;
-        assert!(result.is_success(), "outer call must succeed: {result:?}");
-        let flag = result.output().unwrap();
-        (flag[31] == 1, result.tx_gas_used())
+        let tx: TxEnvelope = reth_ethereum_primitives::TransactionSigned::from(
+            alloy_consensus::Signed::new_unhashed(tx, Signature::test_signature()),
+        )
+        .into();
+        let result = evm.transact_result(&Recovered::new_unchecked(tx, CALLER)).unwrap();
+        assert!(result.status, "outer call must succeed: {result:?}");
+        (result.output[31] == 1, result.tx_gas_used())
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use revm::primitives::hardfork::SpecId;
+use evm2::SpecId;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Default)]

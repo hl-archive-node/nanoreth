@@ -2,8 +2,6 @@
 //! except that it supports pseudo signer for system transactions.
 use std::convert::Infallible;
 
-use crate::evm::spec::HlSpecId;
-use crate::evm::transaction::HlTxEnv;
 use alloy_consensus::{
     SignableTransaction, Signed, Transaction as TransactionTrait, TransactionEnvelope, TxEip1559,
     TxEip2930, TxEip4844, TxEip7702, TxLegacy, TxType, TypedTransaction, crypto::RecoveryError,
@@ -18,13 +16,10 @@ use reth_codecs::DecompressError;
 use reth_codecs::alloy::transaction::{Envelope, FromTxCompact};
 use reth_db::table::{Compress, Decompress};
 use reth_ethereum_primitives::PooledTransactionVariant;
-use reth_evm::EvmEnv;
-use reth_evm::FromRecoveredTx;
 use reth_primitives_traits::Recovered;
 use reth_primitives_traits::{InMemorySize, SignerRecoverable};
-use reth_rpc_convert::{FromConsensusTx, TryIntoTxEnv};
-use reth_rpc_eth_api::{EthTxEnvError, SignTxRequestError, SignableTxRequest, TryIntoSimTx};
-use revm::context::{BlockEnv, TxEnv};
+use reth_rpc_convert::FromConsensusTx;
+use reth_rpc_eth_api::{SignTxRequestError, SignableTxRequest, TryIntoSimTx};
 
 type InnerType = alloy_consensus::EthereumTxEnvelope<TxEip4844>;
 
@@ -136,12 +131,6 @@ impl reth_codecs::Compact for TransactionSigned {
     }
 }
 
-impl FromRecoveredTx<TransactionSigned> for TxEnv {
-    fn from_recovered_tx(tx: &TransactionSigned, sender: Address) -> Self {
-        TxEnv::from_recovered_tx(&tx.inner(), sender)
-    }
-}
-
 impl FromTxCompact for TransactionSigned {
     type TxType = TxType;
 
@@ -222,25 +211,6 @@ impl TryIntoSimTx<TransactionSigned> for TransactionRequest {
         let signature = Signature::new(Default::default(), Default::default(), false);
 
         Ok(tx.into_signed(signature).into())
-    }
-}
-
-impl TryIntoTxEnv<HlTxEnv<TxEnv>, HlSpecId, BlockEnv> for TransactionRequest {
-    type Err = EthTxEnvError;
-
-    fn try_into_tx_env(
-        self,
-        evm_env: &EvmEnv<HlSpecId, BlockEnv>,
-    ) -> Result<HlTxEnv<TxEnv>, Self::Err> {
-        // The inner ethereum conversion works off the mapped ethereum spec.
-        let eth_env = EvmEnv {
-            cfg_env: evm_env
-                .cfg_env
-                .clone()
-                .with_spec_and_mainnet_gas_params(evm_env.cfg_env.spec.into_eth_spec()),
-            block_env: evm_env.block_env.clone(),
-        };
-        Ok(HlTxEnv::new(self.clone().try_into_tx_env(&eth_env)?))
     }
 }
 

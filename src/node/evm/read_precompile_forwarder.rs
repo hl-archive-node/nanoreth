@@ -17,7 +17,7 @@ use jsonrpsee::{
 };
 use jsonrpsee_core::{ClientError, client::ClientT};
 use parking_lot::{Condvar, Mutex};
-use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput, PrecompileResult};
+use crate::node::types::ReadPrecompileResult;
 use std::{
     collections::HashMap,
     num::NonZeroU32,
@@ -161,22 +161,21 @@ impl ReadPrecompileForwarder {
         address: Address,
         input: &[u8],
         gas_limit: u64,
-        reservoir: u64,
         block_number: u64,
         head_hash: B256,
-    ) -> PrecompileResult {
+    ) -> Result<ReadPrecompileResult, String> {
         let input = Bytes::copy_from_slice(input);
         match self.resolve(address, &input, block_number, head_hash)? {
             Response::Output(bytes) => {
                 let gas_used = read_precompile_gas(input.len(), bytes.len());
                 if gas_used > gas_limit {
-                    return Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir));
+                    return Ok(ReadPrecompileResult::OutOfGas);
                 }
-                Ok(PrecompileOutput::new(gas_used, bytes, reservoir))
+                Ok(ReadPrecompileResult::Ok { gas_used, bytes })
             }
             // HL burns the whole gas limit when a read precompile rejects its input, which is
             // also how `ReadPrecompileResult::Error` is replayed for recorded blocks.
-            Response::Rejected => Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, reservoir)),
+            Response::Rejected => Ok(ReadPrecompileResult::Error),
         }
     }
 
@@ -186,7 +185,7 @@ impl ReadPrecompileForwarder {
         input: &Bytes,
         block_number: u64,
         head_hash: B256,
-    ) -> Result<Response, PrecompileError> {
+    ) -> Result<Response, String> {
         let key = (block_number, head_hash, address, input.clone());
 
         let (in_flight, leader) = {
@@ -208,10 +207,10 @@ impl ReadPrecompileForwarder {
             while result.is_none() {
                 in_flight.ready.wait(&mut result);
             }
-            return result.clone().unwrap().map_err(PrecompileError::Fatal);
+            return result.clone().unwrap();
         }
 
-        let result = self.request(address, input).map_err(|err| err.to_string());
+        let result = self.request(address, input);
         let mut cache = self.cache.lock();
         cache.in_flight.remove(&key);
         if let Ok(response) = &result {
@@ -231,10 +230,10 @@ impl ReadPrecompileForwarder {
 
         *in_flight.result.lock() = Some(result.clone());
         in_flight.ready.notify_all();
-        result.map_err(PrecompileError::Fatal)
+        result
     }
 
-    fn request(&self, address: Address, input: &Bytes) -> Result<Response, PrecompileError> {
+    fn request(&self, address: Address, input: &Bytes) -> Result<Response, String> {
         if let Some(rate_limiter) = &self.rate_limiter {
             rate_limiter.wait();
         }
@@ -251,7 +250,7 @@ impl ReadPrecompileForwarder {
         // The client times out on its own; this only guards against the response never arriving.
         let result = rx.recv_timeout(REQUEST_TIMEOUT * 2).map_err(|_| {
             warn!(target: "rpc::eth", %address, "Timed out forwarding read precompile call");
-            PrecompileError::Fatal(format!("read precompile {address} timed out"))
+            format!("read precompile {address} timed out")
         })?;
 
         match result {
@@ -262,9 +261,7 @@ impl ReadPrecompileForwarder {
             }
             Err(err) => {
                 warn!(target: "rpc::eth", %address, %err, "Failed to forward read precompile call");
-                Err(PrecompileError::Fatal(format!(
-                    "failed to forward read precompile {address}: {err}"
-                )))
+                Err(format!("failed to forward read precompile {address}: {err}"))
             }
         }
     }
@@ -396,28 +393,32 @@ mod tests {
         // Precompiles run on blocking workers, which is what the forwarder expects.
         tokio::task::spawn_blocking(move || {
             let head_hash = B256::repeat_byte(1);
-            let output = forwarder.call(L1_BLOCK_NUMBER, &[], 1_000_000, 0, 1, head_hash).unwrap();
-            assert_eq!(output.bytes.len(), 32);
-            assert_eq!(output.gas_used, read_precompile_gas(0, 32));
+            let ok = |result| match result {
+                Ok(ReadPrecompileResult::Ok { gas_used, bytes }) => (gas_used, bytes),
+                other => panic!("expected an output, got {other:?}"),
+            };
+            let (gas_used, bytes) = ok(forwarder.call(L1_BLOCK_NUMBER, &[], 1_000_000, 1, head_hash));
+            assert_eq!(bytes.len(), 32);
+            assert_eq!(gas_used, read_precompile_gas(0, 32));
 
             // A gas limit one short of the cost is not enough to run the precompile.
-            assert!(matches!(
-                forwarder.call(L1_BLOCK_NUMBER, &[], output.gas_used - 1, 0, 1, head_hash),
-                Ok(output) if output.halt_reason() == Some(&PrecompileHalt::OutOfGas)
-            ));
+            assert_eq!(
+                forwarder.call(L1_BLOCK_NUMBER, &[], gas_used - 1, 1, head_hash),
+                Ok(ReadPrecompileResult::OutOfGas)
+            );
 
             // An input the precompile rejects burns the gas limit rather than returning bytes.
-            assert!(matches!(
-                forwarder.call(L1_BLOCK_NUMBER, &[0xde, 0xad], 1_000_000, 0, 1, head_hash),
-                Ok(output) if output.halt_reason() == Some(&PrecompileHalt::OutOfGas)
-            ));
+            assert_eq!(
+                forwarder.call(L1_BLOCK_NUMBER, &[0xde, 0xad], 1_000_000, 1, head_hash),
+                Ok(ReadPrecompileResult::Error)
+            );
 
             // The frame that reverted in #142: a Multicall3 batch reached `bbo` on a block that
             // had recorded no call to it. Priced at 4168 gas on mainnet, which is what a direct
             // call to it costs.
-            let output = forwarder.call(BBO, &BBO_INPUT, 1_000_000, 0, 1, head_hash).unwrap();
-            assert_eq!(output.bytes.len(), 64);
-            assert_eq!(output.gas_used, read_precompile_gas(BBO_INPUT.len(), 64));
+            let (gas_used, bytes) = ok(forwarder.call(BBO, &BBO_INPUT, 1_000_000, 1, head_hash));
+            assert_eq!(bytes.len(), 64);
+            assert_eq!(gas_used, read_precompile_gas(BBO_INPUT.len(), 64));
         })
         .await
         .unwrap();
